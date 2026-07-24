@@ -1,0 +1,30 @@
+[package]
+name = "winetrace"
+version = "0.1.0"
+edition = "2021"
+description = "ptrace-based call/ret tracer for wine-launched PE binaries"
+license = "MIT"
+
+[dependencies]
+# CLI
+clap = { version = "4", features = ["derive"] }
+# Logging facade used by simple_logger
+log = "0.4"
+# Logging
+simple_logger = "5"
+# PE32 parsing
+object = { version = "0.36", features = ["read", "pe"] }
+# Error handling
+anyhow = "1"
+# ptrace bindings (Linux)
+libc = "0.2"
+nix = { version = "0.29", features = ["ptrace", "signal", "process", "fs"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.dev]
+opt-level = 0
+debug = true
