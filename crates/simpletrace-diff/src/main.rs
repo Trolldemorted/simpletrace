@@ -255,10 +255,9 @@ fn load(path: &Path, args: &Args) -> Result<Trace> {
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read `{}`", path.display()))?;
     let trace = parse(&text, args).with_context(|| format!("`{}`", path.display()))?;
     let ranges = &trace.ranges;
-    // Two empty traces must not count as equivalent.
+    // Ranges without events are not an error but a finding, see `compare`: the
+    // exit code must not depend on the filters.
     ensure!(!ranges.is_empty(), "`{}` contains no traced range (no BP_HIT)", path.display());
-    let events = ranges.iter().map(|r| r.items.len()).sum::<usize>();
-    ensure!(events > 0, "`{}` has no events to compare (check --only and --ignore)", path.display());
     Ok(trace)
 }
 
@@ -497,6 +496,7 @@ mod tests {
             trace("a.exe", 0x40_0000, 16, 1, false).replace(r#""stop_addr":2"#, r#""stop_addr":18446744073709551615"#);
         assert!(diverges(&open, &open, &[]), "END never resolved");
         assert!(diverges(&good, &good, &["--only", "b.exe"]), "nothing left to compare");
+        assert!(diverges(&cut, &cut, &["--only", "b.exe"]), "incomplete, whatever the filter");
     }
 
     #[test]
