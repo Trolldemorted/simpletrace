@@ -313,6 +313,8 @@ dependencies = [
 name = "simpletrace-common"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
+ "object",
  "serde",
  "serde_json",
 ]

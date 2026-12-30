@@ -196,12 +196,13 @@ wine_env() {
     $cc -shared -O1 -o fix.dll "$fixtures/dll.c"
     $cc -O1 -o orig.exe "$fixtures/premain.c" fix.dll
     va() { echo "0x$(i686-w64-mingw32-nm orig.exe | awk -v s="$1" '$3 == s { print $1 }')"; }
-    rewrite() { # OUTPUT ORIG_LEAF
-        $cc -O0 -DREWRITE -DORIG_LEAF="$2" -DORIG_TRACED="$(va _traced)" -DORIG_TLS="$(va _tls_callback@12)" -DORIG_FINISH="$(va _finish)" \
+    rewrite() { # OUTPUT ORIG_LEAF [CFLAGS]
+        $cc -O0 ${3:-} -DREWRITE -DORIG_LEAF="$2" -DORIG_TRACED="$(va _traced)" -DORIG_TLS="$(va _tls_callback@12)" -DORIG_FINISH="$(va _finish)" \
             -o "$1" "$fixtures/premain.c" fix.dll
     }
     rewrite good.exe "$(va _leaf)"
     rewrite evil.exe "$(va _other)"
+    rewrite diag.exe "$(va _leaf)" -DDIAG
     printf '#!/bin/sh\n"$@"\n' >wrapper.sh
     chmod +x wrapper.sh
 }
@@ -264,12 +265,29 @@ wine_tests() {
     compare loader-equal 0 --ignore '*.so' --ignore 'libc.so*' --ignore 'ld-linux*' loader-1.out loader-2.out
 
     # Rewrites, matched through .matchfn.
-    for exe in orig good evil; do
+    for exe in orig good evil diag; do
         trace "$exe" 0 $exe.exe --trace "$exe.exe!_traced:$exe.exe!_finish" -- wine ./$exe.exe
     done
     compare rewrite-good 0 --rewrite orig.exe=good.exe --map good.exe orig.out good.out
     compare rewrite-evil 1 --rewrite orig.exe=evil.exe --map evil.exe orig.out evil.out
     expect rewrite-evil 'rewrite of'
+
+    # A function that only the rewrite has.
+    local rw="--rewrite orig.exe=diag.exe --map diag.exe" offset
+    compare diag-diverges 1 $rw orig.out diag.out
+    expect diag-diverges 'has no MATCH_FUNCTION'
+    compare diag-ignored 0 $rw --ignore-call 'diag.exe!_diag_install' orig.out diag.out
+    expect diag-ignored ' 0 calls with 0 events in left, 1 calls with '
+    offset=$(printf '0x%x' $((0x$(i686-w64-mingw32-nm diag.exe | awk '$3 == "_diag_install" { print $1 }') - 0x400000)))
+    compare diag-offset 0 $rw --ignore-call "diag.exe!$offset" orig.out diag.out
+    # That hides nothing else.
+    trace diag-other 0 diag.exe --trace "diag.exe!_traced:diag.exe!_finish" -- wine ./diag.exe diverge
+    compare diag-other-diverges 1 $rw --ignore-call 'diag.exe!_diag_install' orig.out diag-other.out
+    # The range ends inside of the ignored function.
+    trace diag-inside 0 diag.exe --trace "diag.exe!_traced:diag.exe!_diag_inner" -- wine ./diag.exe
+    compare diag-inside-incomplete 1 --ignore-call 'diag.exe!_diag_install' diag-inside.out diag-inside.out
+    expect diag-inside-incomplete 'did not return'
+    compare diag-unknown 2 $rw --ignore-call 'diag.exe!nosuch' orig.out diag.out
     for exe in orig good; do
         trace "loader-$exe" 0 $exe.exe --trace "ntdll.dll!LdrInitializeThunk:$exe.exe!$tls" -- wine ./$exe.exe
     done

@@ -5,7 +5,6 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use object::read::pe::{ImageOptionalHeader, PeFile32};
-use object::{Object, ObjectSegment, ObjectSymbol};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -32,24 +31,4 @@ pub fn pe_entry_rva(path: &Path) -> Result<u64> {
         0 => bail!("`{}` has no entry point", path.display()),
         rva => Ok(rva.into()),
     }
-}
-
-/// Offset of a symbol from the load base of a PE or ELF image.
-pub fn symbol_offset(path: &Path, symbol: &str) -> Result<u64> {
-    let bytes = std::fs::read(path).with_context(|| format!("cannot read `{}`", path.display()))?;
-    let file = object::File::parse(&*bytes).with_context(|| format!("cannot parse `{}`", path.display()))?;
-    let export = || file.exports().ok()?.into_iter().find(|e| e.name() == symbol.as_bytes()).map(|e| e.address());
-    let address = file
-        .symbols()
-        .chain(file.dynamic_symbols())
-        .find(|s| s.is_definition() && s.name() == Ok(symbol))
-        .map(|s| s.address())
-        .or_else(export)
-        .with_context(|| format!("no symbol `{symbol}` in `{}`", path.display()))?;
-    let base = match file.relative_address_base() {
-        // ELF: the image is loaded from the page of its lowest segment.
-        0 => file.segments().map(|s| s.address() & !0xfff).min().unwrap_or(0),
-        base => base,
-    };
-    address.checked_sub(base).context("symbol lies below the image base")
 }

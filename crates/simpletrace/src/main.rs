@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use libc::pid_t;
+use simpletrace_common::anchor::symbol_offset;
 use simpletrace_common::Completion;
 
 use crate::binary::Kind;
@@ -69,7 +70,7 @@ fn prepare(args: &mut Args) -> Result<Launch> {
     for anchor in args.trace.iter().flat_map(|r| [&r.start, &r.end]).flatten() {
         if let Anchor::Symbol { name, symbol } = anchor {
             if path.file_name().is_some_and(|f| f.to_string_lossy() == name.as_str()) {
-                binary::symbol_offset(path, symbol)?;
+                symbol_offset(path, symbol)?;
             }
         }
     }

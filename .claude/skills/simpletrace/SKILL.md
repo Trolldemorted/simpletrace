@@ -128,8 +128,14 @@ trace file. Only the first divergence of each range is meaningful; fix it and
 record again. Before blaming a rewrite, record the original twice and compare
 the two: if they already diverge, the range depends on time, input or addresses.
 
-Do not use `--ignore` or `--only` just to get exit code 0. Say which modules
-were excluded when reporting that two programs are equivalent.
+If the rewrite calls a function that the original does not have at all (a crash
+hook, diagnostics), drop it with `--ignore-call 'New.exe!_symbol'`, or with
+`New.exe!0xOFFSET` as printed in the divergence. That removes the call with all that
+runs until it returns. PE32 C symbols keep their `_`. Use it only for functions that
+are meant to have no counterpart; for all others, add the missing record.
+
+Do not use `--ignore`, `--only` or `--ignore-call` just to get exit code 0. Say what
+was excluded when reporting that two programs are equivalent.
 
 ## Containers
 

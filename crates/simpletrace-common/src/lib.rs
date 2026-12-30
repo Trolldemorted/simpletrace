@@ -5,6 +5,8 @@
 //! `p3pyutil/trace_events.py`, which rejects unknown keys: do not add fields
 //! here without changing the consumer first.
 
+pub mod anchor;
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
+use simpletrace_common::anchor::parse_hex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -116,16 +117,6 @@ fn parse_anchor(s: &str) -> Result<Anchor, String> {
         return Ok(Anchor::Module { name, offset: parse_hex(offset)? });
     }
     Ok(Anchor::Symbol { name, symbol: offset.to_string() })
-}
-
-/// Hex with a mandatory `0x` prefix; there is no decimal fallback.
-fn parse_hex(s: &str) -> Result<u64, String> {
-    let digits =
-        s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).ok_or_else(|| format!("missing `0x` prefix in `{s}`"))?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid hex literal `{s}`"));
-    }
-    u64::from_str_radix(digits, 16).map_err(|e| format!("`{s}`: {e}"))
 }
 
 pub fn validate_ranges(ranges: &[TraceRange]) -> Result<(), String> {

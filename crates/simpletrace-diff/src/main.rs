@@ -2,6 +2,8 @@
 //!
 //! Exit codes: 0 = equivalent, 1 = divergence, 2 = unusable input.
 
+mod ignore;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,7 +13,10 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::Parser;
 use object::read::pe::{ImageOptionalHeader, PeFile32};
 use object::{Object, ObjectSection};
+use simpletrace_common::anchor::parse_hex;
 use simpletrace_common::{Completion, Event, Mode, Target, LOG_TARGET};
+
+use crate::ignore::{Filter, Function};
 
 /// Compare two ndjson traces range by range.
 ///
@@ -54,14 +59,16 @@ struct Args {
     #[arg(long)]
     ignore_kernel: bool,
 
+    /// Drop calls of this function, on both sides, together with all that it
+    /// runs until it returns. For functions that only one of the programs has,
+    /// like diagnostics in a rewrite. Repeatable. To look up a symbol, MODULE
+    /// must be the path of the file, unless it is that of --map.
+    #[arg(long, value_name = "MODULE!SYMBOL|MODULE!0xOFFSET")]
+    ignore_call: Vec<String>,
+
     /// Number of matching events to show before a divergence.
     #[arg(long, default_value_t = 5)]
     context: usize,
-}
-
-fn parse_hex(s: &str) -> Result<u64, String> {
-    let digits = s.strip_prefix("0x").ok_or("missing `0x` prefix")?;
-    u64::from_str_radix(digits, 16).map_err(|e| e.to_string())
 }
 
 fn parse_pair(s: &str) -> Result<(String, String), String> {
@@ -120,6 +127,8 @@ struct Range {
     open: bool,
     /// The range has no END, so it lasts until the target ends.
     endless: bool,
+    /// An ignored function that did not return before the range ended.
+    unfinished: Option<String>,
     items: Vec<Item>,
 }
 
@@ -129,6 +138,8 @@ struct Trace {
     completion: Option<Completion>,
     /// waitpid status of the traced process.
     exit: Option<i32>,
+    /// For each `--ignore-call`: calls and dropped events.
+    ignored: Vec<(usize, usize)>,
 }
 
 /// Decides which addresses of the two traces correspond.
@@ -251,9 +262,9 @@ impl Matcher {
     }
 }
 
-fn load(path: &Path, args: &Args) -> Result<Trace> {
+fn load(path: &Path, args: &Args, functions: &[Function]) -> Result<Trace> {
     let text = std::fs::read_to_string(path).with_context(|| format!("cannot read `{}`", path.display()))?;
-    let trace = parse(&text, args).with_context(|| format!("`{}`", path.display()))?;
+    let trace = parse(&text, args, functions).with_context(|| format!("`{}`", path.display()))?;
     let ranges = &trace.ranges;
     // Ranges without events are not an error but a finding, see `compare`: the
     // exit code must not depend on the filters.
@@ -261,7 +272,8 @@ fn load(path: &Path, args: &Args) -> Result<Trace> {
     Ok(trace)
 }
 
-fn parse(text: &str, args: &Args) -> Result<Trace> {
+fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
+    let mut filter = Filter::new(functions);
     let (mut completion, mut traced, mut exit) = (None, None, None);
     let mut ranges: Vec<Range> = Vec::new();
     let mut modules: BTreeMap<u64, (u64, String)> = BTreeMap::new();
@@ -287,7 +299,10 @@ fn parse(text: &str, args: &Args) -> Result<Trace> {
             }
             Event::BpHit { target, .. } => {
                 traced = Event::read_pid(json);
-                ranges.push(Range { start: target, open: true, endless: false, items: Vec::new() });
+                if let Some(range) = ranges.last_mut() {
+                    range.unfinished = filter.finish();
+                }
+                ranges.push(Range { start: target, open: true, endless: false, unfinished: None, items: Vec::new() });
                 continue;
             }
             Event::Phase { mode, stop_addr, .. } => {
@@ -326,6 +341,9 @@ fn parse(text: &str, args: &Args) -> Result<Trace> {
             | Event::Clone { .. }
             | Event::Stopped { .. } => continue,
         };
+        if filter.drops(line, op, &site, dest.as_ref()) {
+            continue;
+        }
         if is_in(&site, &args.ignore) || (!args.only.is_empty() && !is_in(&site, &args.only)) {
             continue;
         }
@@ -335,7 +353,10 @@ fn parse(text: &str, args: &Args) -> Result<Trace> {
         let range = ranges.last_mut().with_context(|| format!("line {line}: call before any BP_HIT"))?;
         range.items.push(Item { line, op, site, dest });
     }
-    Ok(Trace { ranges, completion, exit })
+    if let Some(range) = ranges.last_mut() {
+        range.unfinished = filter.finish();
+    }
+    Ok(Trace { ranges, completion, exit, ignored: filter.counts })
 }
 
 /// Print the first divergence of a range; returns whether there is one.
@@ -351,6 +372,9 @@ fn compare(index: usize, a: &Range, b: &Range, matcher: &Matcher, context: usize
     for (side, range) in [("left", a), ("right", b)] {
         if range.open {
             report(format!("END was not reached in {side}"));
+        }
+        if let Some(function) = &range.unfinished {
+            report(format!("incomplete in {side}: ignored function {function}, did not return"));
         }
     }
     let common = a.items.iter().zip(&b.items).take_while(|(x, y)| matcher.same_item(x, y)).count();
@@ -378,7 +402,15 @@ fn compare(index: usize, a: &Range, b: &Range, matcher: &Matcher, context: usize
 
 fn run(args: &Args) -> Result<bool> {
     let matcher = Matcher::new(args)?;
-    let (left, right) = (load(&args.left, args)?, load(&args.right, args)?);
+    let resolve = |arg: &String| Function::resolve(arg, args.map.as_deref());
+    let functions = args.ignore_call.iter().map(resolve).collect::<Result<Vec<_>>>()?;
+    let (left, right) = (load(&args.left, args, &functions)?, load(&args.right, args, &functions)?);
+    for (function, (l, r)) in functions.iter().zip(left.ignored.iter().zip(&right.ignored)) {
+        println!(
+            "ignored {}: {} calls with {} events in left, {} calls with {} events in right",
+            function.name, l.0, l.1, r.0, r.1
+        );
+    }
     Ok(compare_traces(&left, &right, &matcher, args.context))
 }
 
@@ -464,7 +496,7 @@ mod tests {
 
     fn diverges(a: &str, b: &str, extra: &[&str]) -> bool {
         let args = args(extra);
-        let (a, b) = (parse(a, &args).unwrap(), parse(b, &args).unwrap());
+        let (a, b) = (parse(a, &args, &[]).unwrap(), parse(b, &args, &[]).unwrap());
         compare_traces(&a, &b, &Matcher::new(&args).unwrap(), 5)
     }
 
@@ -546,7 +578,7 @@ mod tests {
     #[test]
     fn only_a_partial_last_line_is_tolerated() {
         let good = trace("a.exe", 0, 16, 1, true);
-        assert!(parse(&format!("{good}{{\"ki"), &args(&[])).is_ok());
-        assert!(parse(&format!("{{\"ki\n{good}"), &args(&[])).is_err());
+        assert!(parse(&format!("{good}{{\"ki"), &args(&[]), &[]).is_ok());
+        assert!(parse(&format!("{{\"ki\n{good}"), &args(&[]), &[]).is_err());
     }
 }

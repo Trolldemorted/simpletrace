@@ -1,7 +1,8 @@
 // PE32 fixture with code that runs before the entry point: a TLS callback and,
 // through dll.c, a DllMain. argv[1] diverges at run time.
 // With -DREWRITE it plays the rewrite: other code layout, and MATCH_FUNCTION
-// records whose original addresses are passed in as ORIG_* macros.
+// records whose original addresses are passed in as ORIG_* macros. With -DDIAG,
+// it also calls a function that the original does not have.
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,8 +23,23 @@ void NTAPI tls_callback(PVOID module, DWORD reason, PVOID reserved)
 __attribute__((section(".CRT$XLB"), used)) PIMAGE_TLS_CALLBACK tls_entry = tls_callback;
 #endif
 
+// Exists only in some rewrites, without a record.
+#ifdef DIAG
+static LONG WINAPI on_crash(EXCEPTION_POINTERS *e) { return EXCEPTION_CONTINUE_SEARCH; }
+__declspec(noinline) void diag_inner(void) { __asm__(""); }
+__declspec(noinline) void diag_install(void)
+{
+    SetUnhandledExceptionFilter(on_crash);
+    before_main += leaf(0) - 1;
+    diag_inner();
+}
+#else
+#define diag_install()
+#endif
+
 __declspec(noinline) int traced(int n)
 {
+    diag_install();
     return leaf(n) + fp(n) + dll_add(n, 1);
 }
 

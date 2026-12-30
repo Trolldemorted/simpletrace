@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use libc::{pid_t, user_regs_struct};
+use simpletrace_common::anchor::symbol_offset;
 use simpletrace_common::{Event, Mode, UNRESOLVED};
 
-use crate::binary;
 use crate::cli::{Anchor, TraceRange};
 use crate::decode::{self, Op};
 use crate::detect::{self, Match};
@@ -777,7 +777,7 @@ impl Tracer {
         };
         let Some(module) = self.maps.image(name) else { return Ok(None) };
         let offset = match (offset, anchor) {
-            (None, Anchor::Symbol { symbol, .. }) => binary::symbol_offset(module.path.as_ref(), symbol)?,
+            (None, Anchor::Symbol { symbol, .. }) => symbol_offset(module.path.as_ref(), symbol)?,
             (offset, _) => offset.unwrap_or(0),
         };
         Ok(module.base.checked_add(offset))

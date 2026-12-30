@@ -92,8 +92,24 @@ and return addresses inside them always match, as does a direct call with an
 indirect one; calls into any other module must be identical. `--map` reads the
 `MATCH_FUNCTION` records (`.matchfn`) from the rewrite and additionally requires
 the called functions to be mapped to each other. A call to a function without a
-record is a divergence. START needs a record only if it is a mapped function on
+record is a divergence, unless `--ignore-call` names it. START needs a record only if it is a mapped function on
 one side.
+
+`--ignore-call MODULE!SYMBOL` (or `MODULE!0xOFFSET`) is for functions that only one
+side has, like a crash handler that the rewrite installs. A call of that function is
+dropped together with all that runs until it returns, on both sides and before any
+other filter; it needs no `MATCH_FUNCTION`. To look up a symbol, give the path of the
+file as MODULE, unless it is that of `--map`. The number of dropped calls and events
+is printed. If the range ends before the function returns, it is incomplete (exit
+code 1), because nothing is left to compare after the call.
+
+```sh
+simpletrace-diff --rewrite Patrician3.exe=Patrizia3.exe --map src/Patrizia3.exe \
+    --ignore-call 'Patrizia3.exe!_Diag_InstallCrashHandler' orig.trace rewrite.trace
+```
+
+The function must be the destination of the call itself. If the linker put a jump
+thunk in between, use the offset of the thunk, as shown in the diff.
 
 Native programs can depend on address space randomisation and on time. Run both
 traces under `setarch -R`, and use `--ignore-kernel` to skip the vdso. Addresses
