@@ -1,0 +1,552 @@
+//! `simpletrace-diff`: compare the call/ret streams of two ndjson traces.
+//!
+//! Exit codes: 0 = equivalent, 1 = divergence, 2 = unusable input.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{bail, ensure, Context, Result};
+use clap::Parser;
+use object::read::pe::{ImageOptionalHeader, PeFile32};
+use object::{Object, ObjectSection};
+use simpletrace_common::{Completion, Event, Mode, Target, LOG_TARGET};
+
+/// Compare two ndjson traces range by range.
+///
+/// Addresses are compared as module + offset, so relocation does not matter.
+/// Exits with 0 if the traces are equivalent, 1 if they diverge or are
+/// incomplete, and 2 on errors.
+#[derive(Parser)]
+#[command(name = "simpletrace-diff", version)]
+struct Args {
+    left: PathBuf,
+    right: PathBuf,
+
+    /// Treat LEFT's module OLD and RIGHT's module NEW as different builds of
+    /// one program: any address in OLD matches any address in NEW, and direct
+    /// matches indirect calls. Calls to other modules must still match exactly.
+    #[arg(long, value_name = "OLD=NEW", value_parser = parse_pair)]
+    rewrite: Vec<(String, String)>,
+
+    /// The rewrite's PE file, with its MATCH_FUNCTION records (`.matchfn`).
+    /// Calls into NEW then only match calls into OLD if the two functions are
+    /// mapped to each other. Needs --rewrite with this file's name as NEW.
+    #[arg(long, value_name = "NEW.EXE", requires = "rewrite")]
+    map: Option<PathBuf>,
+
+    /// Image base of OLD, which the addresses in `.matchfn` include.
+    #[arg(long, value_name = "ADDR", default_value = "0x400000", value_parser = parse_hex)]
+    original_base: u64,
+
+    /// Only compare calls made from, and returns into, this module. Repeatable.
+    #[arg(long, value_name = "MODULE")]
+    only: Vec<String>,
+
+    /// Skip calls made from, and returns into, this module. Repeatable. A
+    /// trailing or leading `*` matches any suffix or prefix.
+    #[arg(long, value_name = "MODULE")]
+    ignore: Vec<String>,
+
+    /// Skip calls made from, and returns into, the vdso, whose control flow
+    /// depends on timing. Same as --ignore '[vdso]' --ignore '[vsyscall]'.
+    #[arg(long)]
+    ignore_kernel: bool,
+
+    /// Number of matching events to show before a divergence.
+    #[arg(long, default_value_t = 5)]
+    context: usize,
+}
+
+fn parse_hex(s: &str) -> Result<u64, String> {
+    let digits = s.strip_prefix("0x").ok_or("missing `0x` prefix")?;
+    u64::from_str_radix(digits, 16).map_err(|e| e.to_string())
+}
+
+fn parse_pair(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((a, b)) if !a.is_empty() && !b.is_empty() => Ok((a.into(), b.into())),
+        _ => Err("expected OLD=NEW".into()),
+    }
+}
+
+fn is_in(target: &Target, modules: &[String]) -> bool {
+    let Target::Module { module, .. } = target else { return false };
+    modules.iter().any(|pattern| match (pattern.strip_prefix('*'), pattern.strip_suffix('*')) {
+        (Some(suffix), _) => module.ends_with(suffix),
+        (_, Some(prefix)) => module.starts_with(prefix),
+        _ => module == pattern,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Call,
+    CallInd,
+    Ret,
+}
+
+/// One compared event.
+#[derive(Debug)]
+struct Item {
+    line: usize,
+    op: Op,
+    /// Call instruction, or return address for `Ret`.
+    site: Target,
+    dest: Option<Target>,
+}
+
+impl fmt::Display for Item {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.op, &self.dest) {
+            (Op::Ret, _) => write!(f, "RET to {}", self.site)?,
+            (op, dest) => {
+                write!(f, "{} {} -> ", if op == Op::Call { "CALL" } else { "CALL_IND" }, self.site)?;
+                match dest {
+                    Some(dest) => write!(f, "{dest}")?,
+                    None => write!(f, "?")?,
+                }
+            }
+        }
+        write!(f, "  (line {})", self.line)
+    }
+}
+
+#[derive(Debug)]
+struct Range {
+    start: Target,
+    /// The range has an END that was not reached.
+    open: bool,
+    /// The range has no END, so it lasts until the target ends.
+    endless: bool,
+    items: Vec<Item>,
+}
+
+struct Trace {
+    ranges: Vec<Range>,
+    /// None if the recording was cut short.
+    completion: Option<Completion>,
+    /// waitpid status of the traced process.
+    exit: Option<i32>,
+}
+
+/// Decides which addresses of the two traces correspond.
+struct Matcher {
+    rewrite: Vec<(String, String)>,
+    map: Option<FunctionMap>,
+}
+
+struct FunctionMap {
+    /// Basename of the rewrite.
+    module: String,
+    /// (rewrite RVA, original RVA)
+    pairs: HashSet<(u64, u64)>,
+}
+
+impl FunctionMap {
+    fn load(path: &Path, original_base: u64) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let pe = PeFile32::parse(&*bytes).context("not a PE32 file")?;
+        let section = pe.section_by_name(".matchfn").context("no .matchfn section")?;
+        let base = pe.nt_headers().optional_header.image_base();
+        let pairs = Self::parse(section.data()?, base, original_base)?;
+        let module = path.file_name().context("no file name")?.to_string_lossy().into_owned();
+        Ok(Self { module, pairs })
+    }
+
+    /// Records are { u32 rewrite_address; u32 original_rva; }. Despite its
+    /// name, the second field is a virtual address too.
+    fn parse(data: &[u8], rewrite_base: u64, original_base: u64) -> Result<HashSet<(u64, u64)>> {
+        let mut pairs = HashSet::new();
+        for record in data.as_chunks::<8>().0 {
+            let field = |i: usize| u64::from(u32::from_le_bytes(record[i..i + 4].try_into().unwrap()));
+            let (rewrite, original) = (field(0), field(4));
+            if (rewrite, original) == (0, 0) {
+                continue; // section padding
+            }
+            let (Some(r), Some(o)) = (rewrite.checked_sub(rewrite_base), original.checked_sub(original_base)) else {
+                bail!("record 0x{rewrite:x} -> 0x{original:x} lies below the image base");
+            };
+            pairs.insert((r, o));
+        }
+        ensure!(!pairs.is_empty(), ".matchfn has no records");
+        Ok(pairs)
+    }
+}
+
+impl Matcher {
+    fn new(args: &Args) -> Result<Self> {
+        let map = match &args.map {
+            Some(path) => {
+                let map =
+                    FunctionMap::load(path, args.original_base).with_context(|| format!("`{}`", path.display()))?;
+                ensure!(
+                    args.rewrite.iter().any(|(_, new)| *new == map.module),
+                    "--rewrite does not name `{}`",
+                    map.module
+                );
+                Some(map)
+            }
+            None => None,
+        };
+        Ok(Self { rewrite: args.rewrite.clone(), map })
+    }
+
+    fn is_rewrite(&self, a: &Target, b: &Target) -> bool {
+        matches!((a, b), (Target::Module { module: a, .. }, Target::Module { module: b, .. })
+            if self.rewrite.iter().any(|(old, new)| old == a && new == b))
+    }
+
+    /// Code locations inside functions, which have no counterpart in a rewrite.
+    fn same_site(&self, a: &Target, b: &Target) -> bool {
+        a == b || self.is_rewrite(a, b)
+    }
+
+    /// Function entries.
+    fn same_function(&self, a: &Target, b: &Target) -> bool {
+        match (a, b, &self.map) {
+            (Target::Module { offset: old, .. }, Target::Module { module, offset: new }, Some(map))
+                if *module == map.module && self.is_rewrite(a, b) =>
+            {
+                map.pairs.contains(&(*new, *old))
+            }
+            _ => self.same_site(a, b),
+        }
+    }
+
+    /// START may be anywhere in a function, or outside of all mapped ones.
+    fn same_start(&self, a: &Target, b: &Target) -> bool {
+        match (a, b, &self.map) {
+            (Target::Module { offset: old, .. }, Target::Module { module, offset: new }, Some(map))
+                if *module == map.module && self.is_rewrite(a, b) =>
+            {
+                map.pairs.contains(&(*new, *old)) || !map.pairs.iter().any(|(n, o)| n == new || o == old)
+            }
+            _ => self.same_site(a, b),
+        }
+    }
+
+    fn same_item(&self, a: &Item, b: &Item) -> bool {
+        let op = a.op == b.op || (a.op != Op::Ret && b.op != Op::Ret && self.is_rewrite(&a.site, &b.site));
+        let dest = match (&a.dest, &b.dest) {
+            (Some(a), Some(b)) => self.same_function(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        op && dest && self.same_site(&a.site, &b.site)
+    }
+
+    /// What `.matchfn` says about a destination in the rewrite.
+    fn note(&self, item: &Item) -> String {
+        match (&item.dest, &self.map) {
+            (Some(Target::Module { module, offset }), Some(map)) if *module == map.module => {
+                match map.pairs.iter().find(|(new, _)| new == offset) {
+                    Some((_, old)) => format!("  [rewrite of !0x{old:x}]"),
+                    None => "  [has no MATCH_FUNCTION]".into(),
+                }
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+fn load(path: &Path, args: &Args) -> Result<Trace> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read `{}`", path.display()))?;
+    let trace = parse(&text, args).with_context(|| format!("`{}`", path.display()))?;
+    let ranges = &trace.ranges;
+    // Two empty traces must not count as equivalent.
+    ensure!(!ranges.is_empty(), "`{}` contains no traced range (no BP_HIT)", path.display());
+    let events = ranges.iter().map(|r| r.items.len()).sum::<usize>();
+    ensure!(events > 0, "`{}` has no events to compare (check --only and --ignore)", path.display());
+    Ok(trace)
+}
+
+fn parse(text: &str, args: &Args) -> Result<Trace> {
+    let (mut completion, mut traced, mut exit) = (None, None, None);
+    let mut ranges: Vec<Range> = Vec::new();
+    let mut modules: BTreeMap<u64, (u64, String)> = BTreeMap::new();
+    let count = text.lines().count();
+    for (i, json) in text.lines().enumerate() {
+        let line = i + 1;
+        let event = match Event::from_json(json) {
+            Ok(event) => event,
+            // The tracer may have been killed while writing the last line.
+            Err(_) if line == count && !text.ends_with('\n') => break,
+            Err(e) => bail!("line {line}: {e}"),
+        };
+        let (op, site, dest) = match event {
+            Event::Mmap { base, size, module, .. } => {
+                if let Some(module) = module {
+                    modules.insert(base, (size, module));
+                }
+                continue;
+            }
+            Event::Munmap { base, .. } => {
+                modules.remove(&base);
+                continue;
+            }
+            Event::BpHit { target, .. } => {
+                traced = Event::read_pid(json);
+                ranges.push(Range { start: target, open: true, endless: false, items: Vec::new() });
+                continue;
+            }
+            Event::Phase { mode, stop_addr, .. } => {
+                if let Some(range) = ranges.last_mut() {
+                    range.open = mode == Mode::SingleStep && stop_addr != 0;
+                    range.endless = mode == Mode::SingleStep && stop_addr == 0;
+                }
+                continue;
+            }
+            Event::Call { target, dest, .. } => (Op::Call, target, dest),
+            Event::CallInd { target, dest, .. } => (Op::CallInd, target, dest),
+            Event::Ret { target, .. } => {
+                let site = match modules.range(..=target).next_back() {
+                    Some((base, (size, module))) if target - base < *size => {
+                        Target::Module { module: module.clone(), offset: target - base }
+                    }
+                    _ => Target::Raw { raw: target },
+                };
+                (Op::Ret, site, None)
+            }
+            Event::Exit { code } => {
+                if traced.is_some() && traced == Event::read_pid(json) {
+                    exit = Some(code);
+                }
+                continue;
+            }
+            Event::Log { target, message, .. } => {
+                if target == LOG_TARGET {
+                    completion = Completion::parse(&message).or(completion);
+                }
+                continue;
+            }
+            Event::Exec { .. }
+            | Event::Fork { .. }
+            | Event::Vfork { .. }
+            | Event::Clone { .. }
+            | Event::Stopped { .. } => continue,
+        };
+        if is_in(&site, &args.ignore) || (!args.only.is_empty() && !is_in(&site, &args.only)) {
+            continue;
+        }
+        if args.ignore_kernel && is_in(&site, &["[vdso]".into(), "[vsyscall]".into()]) {
+            continue;
+        }
+        let range = ranges.last_mut().with_context(|| format!("line {line}: call before any BP_HIT"))?;
+        range.items.push(Item { line, op, site, dest });
+    }
+    Ok(Trace { ranges, completion, exit })
+}
+
+/// Print the first divergence of a range; returns whether there is one.
+fn compare(index: usize, a: &Range, b: &Range, matcher: &Matcher, context: usize) -> bool {
+    let mut diverged = false;
+    let mut report = |what: String| {
+        println!("range {index}: {what}");
+        diverged = true;
+    };
+    if !matcher.same_start(&a.start, &b.start) {
+        report(format!("different START: {} vs {}", a.start, b.start));
+    }
+    for (side, range) in [("left", a), ("right", b)] {
+        if range.open {
+            report(format!("END was not reached in {side}"));
+        }
+    }
+    let common = a.items.iter().zip(&b.items).take_while(|(x, y)| matcher.same_item(x, y)).count();
+    if common < a.items.len().max(b.items.len()) {
+        report(format!("diverges after {common} matching events ({} vs {} in total)", a.items.len(), b.items.len()));
+        for item in &a.items[common.saturating_sub(context)..common] {
+            println!("      {item}");
+        }
+        for (sign, range) in [('-', a), ('+', b)] {
+            match range.items.get(common) {
+                Some(item) if sign == '+' => println!("    {sign} {item}{}", matcher.note(item)),
+                Some(item) => println!("    {sign} {item}"),
+                None => println!("    {sign} <end of range>"),
+            }
+        }
+    }
+    if a.items.is_empty() && b.items.is_empty() {
+        report("no events to compare (check --only and --ignore)".into());
+    }
+    if !diverged {
+        println!("range {index}: equivalent, {common} events from {}", a.start);
+    }
+    diverged
+}
+
+fn run(args: &Args) -> Result<bool> {
+    let matcher = Matcher::new(args)?;
+    let (left, right) = (load(&args.left, args)?, load(&args.right, args)?);
+    Ok(compare_traces(&left, &right, &matcher, args.context))
+}
+
+fn compare_traces(left: &Trace, right: &Trace, matcher: &Matcher, context: usize) -> bool {
+    let mut diverged = false;
+    for (i, (a, b)) in left.ranges.iter().zip(&right.ranges).enumerate() {
+        diverged |= compare(i, a, b, matcher, context);
+    }
+    let mut report = |what: String| {
+        println!("{what}");
+        diverged = true;
+    };
+    if left.ranges.len() != right.ranges.len() {
+        report(format!("different number of ranges: {} vs {}", left.ranges.len(), right.ranges.len()));
+    }
+    for (side, trace) in [("left", left), ("right", right)] {
+        match trace.completion {
+            None => report(format!("{side} is incomplete: the recording was cut short")),
+            Some(c) if !c.is_full() => {
+                report(format!("{side} is incomplete: only {} of {} ranges completed", c.completed, c.requested));
+            }
+            Some(_) => {}
+        }
+    }
+    let endless = |t: &Trace| t.ranges.last().is_some_and(|r| r.endless);
+    if endless(left) && endless(right) && left.exit != right.exit {
+        report(format!("the targets ended differently: {} vs {}", describe(left.exit), describe(right.exit)));
+    }
+    diverged
+}
+
+/// A waitpid status in words.
+fn describe(status: Option<i32>) -> String {
+    match status {
+        None => "unknown".into(),
+        Some(s) if s & 0x7f == 0 => format!("exit code {}", s >> 8 & 0xff),
+        Some(s) => format!("signal {}", s & 0x7f),
+    }
+}
+
+fn main() -> ExitCode {
+    match run(&Args::parse()) {
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("simpletrace-diff: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(extra: &[&str]) -> Args {
+        Args::parse_from([&["simpletrace-diff", "l", "r"], extra].concat())
+    }
+
+    /// A trace of `module` loaded at `base` calling `dest`.
+    fn trace(module: &str, base: u64, offset: u64, dest: u64, end: bool) -> String {
+        let site = format!(r#"{{"kind":"module","module":"{module}","offset":{offset}}}"#);
+        let mut s = format!(
+            r#"{{"kind":"MMAP","base":{base},"size":4096,"module":"{module}","offset":0}}
+{{"kind":"BP_HIT","target":{site}}}
+{{"kind":"PHASE","phase_number":1,"mode":"SINGLE_STEP","anchor":1,"stop_addr":2,"steps":0}}
+{{"kind":"CALL","target":{site},"dest":{{"kind":"module","module":"k.dll","offset":{dest}}}}}
+{{"kind":"RET","target":{}}}
+"#,
+            base + offset + 5
+        );
+        if end {
+            s += "{\"kind\":\"PHASE\",\"phase_number\":2,\"mode\":\"CONT\",\"anchor\":0,\"stop_addr\":2,\"steps\":9}\n";
+            s += &completion(1, 1);
+        }
+        s
+    }
+
+    fn completion(completed: usize, requested: usize) -> String {
+        let message = Completion { completed, requested }.to_string();
+        Event::Log { level: "INFO".into(), target: LOG_TARGET.into(), message }.to_json(1, "") + "\n"
+    }
+
+    fn diverges(a: &str, b: &str, extra: &[&str]) -> bool {
+        let args = args(extra);
+        let (a, b) = (parse(a, &args).unwrap(), parse(b, &args).unwrap());
+        compare_traces(&a, &b, &Matcher::new(&args).unwrap(), 5)
+    }
+
+    #[test]
+    fn comparison() {
+        let base = trace("a.exe", 0x40_0000, 16, 1, true);
+        assert!(!diverges(&base, &trace("a.exe", 0x90_0000, 16, 1, true), &[]), "relocation");
+        assert!(diverges(&base, &trace("a.exe", 0x40_0000, 16, 2, true), &[]), "other destination");
+        assert!(diverges(&base, &trace("a.exe", 0x40_0000, 32, 1, true), &[]), "other call site");
+        let open = trace("a.exe", 0x40_0000, 16, 1, false);
+        assert!(diverges(&open, &open, &[]), "END never reached");
+        let rewrite = ["--rewrite", "a.exe=b.exe"];
+        assert!(!diverges(&base, &trace("b.exe", 0x40_0000, 32, 1, true), &rewrite));
+        assert!(diverges(&base, &trace("b.exe", 0x40_0000, 32, 2, true), &rewrite));
+    }
+
+    /// Whatever is missing from both traces must not be passed over.
+    #[test]
+    fn incomplete_traces_are_never_equivalent() {
+        let good = trace("a.exe", 0x40_0000, 16, 1, true);
+        assert!(!diverges(&good, &good, &[]));
+        let missing = good.replace("=1/1", "=1/2");
+        assert!(diverges(&missing, &missing, &[]), "second range never started");
+        let cut = good.replace(&completion(1, 1), "");
+        assert!(diverges(&cut, &cut, &[]), "recording cut short");
+        let unresolved = good.replace(r#""stop_addr":2,"steps":0"#, r#""stop_addr":18446744073709551615,"steps":0"#);
+        assert!(!diverges(&unresolved, &unresolved, &[]), "END resolved and reached");
+        let open =
+            trace("a.exe", 0x40_0000, 16, 1, false).replace(r#""stop_addr":2"#, r#""stop_addr":18446744073709551615"#);
+        assert!(diverges(&open, &open, &[]), "END never resolved");
+        assert!(diverges(&good, &good, &["--only", "b.exe"]), "nothing left to compare");
+    }
+
+    #[test]
+    fn endless_ranges_compare_the_exit_status() {
+        let base = trace("a.exe", 0x40_0000, 16, 1, false).replace(r#""stop_addr":2"#, r#""stop_addr":0"#);
+        let ended = |pid: i32, code| {
+            let start = base.replace(r#"{"kind":"BP_HIT","#, r#"{"kind":"BP_HIT","pid":1,"#);
+            format!("{start}{}\n{}", Event::Exit { code }.to_json(pid, ""), completion(1, 1))
+        };
+        assert!(!diverges(&ended(1, 0), &ended(1, 0), &[]));
+        assert!(diverges(&ended(1, 0), &ended(1, 256), &[]));
+        assert!(!diverges(&ended(2, 0), &ended(2, 256), &[]), "another process");
+    }
+
+    #[test]
+    fn addresses_outside_of_modules_compare_exactly() {
+        let base = trace("a.exe", 0x40_0000, 16, 1, true);
+        let raw = |addr: u64| {
+            base.replace(
+                r#"{"kind":"module","module":"k.dll","offset":1}"#,
+                &format!(r#"{{"kind":"raw","raw":{addr}}}"#),
+            )
+        };
+        assert!(!diverges(&raw(0x7f00_0000_0000), &raw(0x7f00_0000_0000), &[]));
+        assert!(diverges(&raw(0x7f00_0000_0000), &raw(0x7f00_0000_0040), &[]));
+    }
+
+    #[test]
+    fn function_map() {
+        // 0x401000 -> 0x63c947, then padding.
+        let data = [0, 0x10, 0x40, 0, 0x47, 0xc9, 0x63, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let pairs = FunctionMap::parse(&data, 0x40_0000, 0x40_0000).unwrap();
+        assert_eq!(pairs, HashSet::from([(0x1000, 0x23_c947)]));
+        assert!(FunctionMap::parse(&data[8..], 0, 0).is_err());
+
+        let addr = |module: &str, offset| Target::Module { module: module.into(), offset };
+        let map = Some(FunctionMap { module: "b.exe".into(), pairs });
+        let m = Matcher { rewrite: vec![("a.exe".into(), "b.exe".into())], map };
+        assert!(m.same_function(&addr("a.exe", 0x23_c947), &addr("b.exe", 0x1000)));
+        assert!(!m.same_function(&addr("a.exe", 0x23_c948), &addr("b.exe", 0x1000)));
+        assert!(!m.same_function(&addr("a.exe", 0x23_c947), &addr("b.exe", 0x1004)));
+        assert!(m.same_site(&addr("a.exe", 1), &addr("b.exe", 2)));
+        assert!(m.same_start(&addr("a.exe", 1), &addr("b.exe", 2)), "neither is a mapped function");
+        assert!(!m.same_start(&addr("a.exe", 0x23_c947), &addr("b.exe", 2)));
+    }
+
+    #[test]
+    fn only_a_partial_last_line_is_tolerated() {
+        let good = trace("a.exe", 0, 16, 1, true);
+        assert!(parse(&format!("{good}{{\"ki"), &args(&[])).is_ok());
+        assert!(parse(&format!("{{\"ki\n{good}"), &args(&[])).is_err());
+    }
+}

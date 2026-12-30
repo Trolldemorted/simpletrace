@@ -1,0 +1,841 @@
+//! The ptrace event loop and range state machine.
+//!
+//! ```text
+//! Waiting --START breakpoint--> Tracing --rip == END--> Waiting (next range) | Done
+//! ```
+//!
+//! START is armed in all threads of the target. The first one to get there is
+//! stepped until it reaches END; meanwhile, the others run freely.
+//!
+//! Processes below the launched
+//! command are followed until the target is known; from then on, new processes
+//! are detached. That matters for wine, whose wineserver must be able to
+//! ptrace the helper processes itself.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use libc::{pid_t, user_regs_struct};
+use simpletrace_common::{Event, Mode, UNRESOLVED};
+
+use crate::binary;
+use crate::cli::{Anchor, TraceRange};
+use crate::decode::{self, Op};
+use crate::detect::{self, Match};
+use crate::modules::ModuleMap;
+use crate::output;
+use crate::ptrace::{self, Resume};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Running freely until the current range's START.
+    Waiting,
+    /// Single-stepping inside the current range.
+    Tracing,
+    /// All ranges finished.
+    Done,
+}
+
+/// A system call that is run between two syscall stops instead of being stepped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyscallStep {
+    sets_mask: bool,
+    entered: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Success,
+    BpNeverFired,
+    Timeout,
+    TargetKilled,
+    Interrupted,
+    ExecFailed,
+    PtraceDenied,
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Install the signal handlers the event loop relies on. The others end
+/// the run in an orderly way: a target left behind would trap on a stale breakpoint.
+pub fn install_signal_handlers() -> io::Result<()> {
+    extern "C" fn interrupt(_: i32) {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+    extern "C" fn tick(_: i32) {}
+    unsafe {
+        for (signal, handler) in [
+            (libc::SIGTERM, interrupt as extern "C" fn(i32)),
+            (libc::SIGINT, interrupt),
+            (libc::SIGQUIT, interrupt),
+            (libc::SIGHUP, interrupt),
+            (libc::SIGALRM, tick),
+        ] {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            // nohup
+            if signal == libc::SIGHUP
+                && libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+                && action.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            action = std::mem::zeroed();
+            action.sa_sigaction = handler as usize;
+            // No SA_RESTART: waitpid must return EINTR.
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub struct Tracer {
+    ranges: Vec<TraceRange>,
+    /// Basename identifying the target; None if the launched process is it.
+    probe: Option<String>,
+    launcher: pid_t,
+    /// The target process.
+    target: Option<pid_t>,
+    /// Its threads, with the breakpoint that is set in each.
+    threads: BTreeMap<pid_t, Option<u64>>,
+    /// The thread being stepped.
+    stepped: Option<pid_t>,
+    /// Threads asked to stop because their breakpoint is out of date.
+    interrupted: BTreeSet<pid_t>,
+    /// Stopped threads and the signals to resume them with, waiting for
+    /// `interrupted`: they must not get to START before it is set everywhere.
+    held: Vec<(pid_t, i32)>,
+    held_since: Option<Instant>,
+    /// The target is not a mere wrapper script, which its child would replace.
+    is_final: bool,
+    state: State,
+    /// Index of the current range.
+    current: usize,
+    phase: u64,
+    steps: u64,
+    /// The address of START, while waiting for it.
+    armed: Option<u64>,
+    /// START names a module that is not mapped yet.
+    unresolved: bool,
+    end: Option<u64>,
+    maps: ModuleMap,
+    /// The instruction being stepped is a syscall that may change the map.
+    maps_stale: bool,
+    /// The `pushf` being stepped over ends here.
+    after_pushf: Option<u64>,
+    /// The target stands before this instruction since an exec, already
+    /// reported; resuming traps there once more before executing it.
+    after_exec: Option<u64>,
+    /// Reported once the instruction was executed: a signal can still get in
+    /// front of it, and it is decoded again after the handler.
+    pending: Option<(u64, Event)>,
+    /// The next instruction is such a system call.
+    syscall: Option<SyscallStep>,
+    /// The target believes that SIGTRAP is blocked. If it really were, the
+    /// kernel would remove its SIGTRAP handler on the next step.
+    sigtrap_blocked: bool,
+    /// PHASE 0 was reported.
+    announced: bool,
+    fired: bool,
+}
+
+impl Tracer {
+    pub fn new(ranges: Vec<TraceRange>, probe: Option<String>, launcher: pid_t) -> Self {
+        Self {
+            ranges,
+            probe,
+            launcher,
+            target: None,
+            threads: BTreeMap::new(),
+            stepped: None,
+            interrupted: BTreeSet::new(),
+            held: Vec::new(),
+            held_since: None,
+            is_final: false,
+            state: State::Waiting,
+            current: 0,
+            phase: 0,
+            steps: 0,
+            armed: None,
+            unresolved: false,
+            end: None,
+            maps: ModuleMap::default(),
+            maps_stale: false,
+            after_pushf: None,
+            after_exec: None,
+            pending: None,
+            syscall: None,
+            sigtrap_blocked: false,
+            announced: false,
+            fired: false,
+        }
+    }
+
+    /// Whether any anchor was reached.
+    pub fn fired(&self) -> bool {
+        self.fired
+    }
+
+    /// Number of completed ranges. A range without END completes with its
+    /// thread or the whole target.
+    pub fn completed(&self, target_ended: bool) -> usize {
+        let endless = self.state == State::Tracing && self.ranges[self.current].end.is_none();
+        self.current + usize::from(endless && (target_ended || self.stepped.is_none()))
+    }
+
+    pub fn run(&mut self, duration: Option<Duration>) -> Result<Outcome> {
+        let result = self.event_loop(duration.map(|d| Instant::now() + d));
+        if !matches!(result, Ok(Outcome::ExecFailed | Outcome::PtraceDenied)) {
+            let exited = matches!(result, Ok(Outcome::Success | Outcome::BpNeverFired | Outcome::TargetKilled));
+            self.shutdown(!exited);
+        }
+        result
+    }
+
+    fn event_loop(&mut self, deadline: Option<Instant>) -> Result<Outcome> {
+        // The tracee stops with a plain SIGTRAP once its first exec succeeded.
+        let mut status = 0;
+        while unsafe { libc::waitpid(self.launcher, &mut status, libc::__WALL) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e).context("initial waitpid failed");
+            }
+        }
+        if !libc::WIFSTOPPED(status) {
+            let denied = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 126;
+            return Ok(if denied { Outcome::PtraceDenied } else { Outcome::ExecFailed });
+        }
+        ptrace::set_options(self.launcher).context("PTRACE_SETOPTIONS failed")?;
+        self.on_exec(self.launcher)?;
+        self.settle(self.launcher, 0)?;
+
+        // A periodic signal interrupts waitpid so that the deadline and
+        // INTERRUPTED are noticed even if no tracee event ever arrives.
+        let tick = libc::timeval { tv_sec: 0, tv_usec: 200_000 };
+        let timer = libc::itimerval { it_interval: tick, it_value: tick };
+        if unsafe { libc::setitimer(libc::ITIMER_REAL, &timer, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error()).context("setitimer failed");
+        }
+
+        loop {
+            if INTERRUPTED.load(Ordering::Relaxed) {
+                return Ok(Outcome::Interrupted);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(Outcome::Timeout);
+            }
+            if self.held_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
+                log::warn!("threads {:?} do not stop; they may miss START", self.interrupted);
+                self.interrupted.clear();
+                self.release_held()?;
+            }
+            let pid = unsafe { libc::waitpid(-1, &mut status, libc::__WALL) };
+            if pid < 0 {
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ECHILD) => {
+                        log::error!("all processes exited and none was recognised as the target");
+                        return Ok(Outcome::BpNeverFired);
+                    }
+                    _ => return Err(e).context("waitpid failed"),
+                }
+            }
+            if !libc::WIFSTOPPED(status) {
+                output::emit(pid, &Event::Exit { code: status })?;
+                if self.target == Some(pid) {
+                    return Ok(match (libc::WIFEXITED(status), self.fired) {
+                        (false, _) => Outcome::TargetKilled,
+                        (true, false) => Outcome::BpNeverFired,
+                        (true, true) => Outcome::Success,
+                    });
+                }
+                self.on_thread_exit(pid)?;
+                continue;
+            }
+            if status >> 8 == libc::SIGSTOP && !self.threads.contains_key(&pid) {
+                // A new child inherits the flags of a stepped parent.
+                let _ = ptrace::regs(pid).and_then(|regs| ptrace::clear_trap_flag(pid, &regs));
+            }
+            let handled = if status >> 8 == libc::SIGSTOP && self.releases(pid) {
+                ptrace::resume(pid, Resume::Detach, 0).map_err(Into::into)
+            } else {
+                self.on_stop(pid, status).and_then(|signal| self.settle(pid, signal))
+            };
+            ignore_vanished(handled)?;
+        }
+    }
+
+    /// Leave no tracee stopped behind: optionally kill the target, reap it and
+    /// the launcher, and detach from everything else without harming it.
+    fn shutdown(&mut self, kill: bool) {
+        let target = self.target.unwrap_or(self.launcher);
+        let mut waiting = vec![self.launcher];
+        if kill {
+            unsafe { libc::kill(target, libc::SIGKILL) };
+            waiting.push(target);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !waiting.is_empty() && Instant::now() < deadline {
+            let mut status = 0;
+            match unsafe { libc::waitpid(-1, &mut status, libc::__WALL | libc::WNOHANG) } {
+                0 => std::thread::sleep(Duration::from_millis(5)),
+                -1 if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted => return,
+                -1 => {}
+                pid if libc::WIFSTOPPED(status) => {
+                    let signal = libc::WSTOPSIG(status);
+                    let internal = status >> 16 != 0 || [libc::SIGTRAP, libc::SIGSTOP].contains(&(signal & 0x7f));
+                    let _ = ptrace::resume(pid, Resume::Detach, if internal { 0 } else { signal });
+                }
+                pid => waiting.retain(|&p| p != pid),
+            }
+        }
+    }
+
+    fn resume(&self, pid: pid_t, signal: i32) -> Result<()> {
+        let how = if self.stepped == Some(pid) {
+            if self.syscall.is_some() {
+                Resume::Syscall
+            } else {
+                Resume::Step
+            }
+        } else if self.watching() && self.threads.contains_key(&pid) {
+            Resume::Syscall
+        } else {
+            Resume::Cont
+        };
+        Ok(ptrace::resume(pid, how, signal)?)
+    }
+
+    /// Whether to look at the threads' system calls, because an anchor's module
+    /// is not mapped yet.
+    fn watching(&self) -> bool {
+        match self.state {
+            State::Waiting => self.unresolved,
+            State::Tracing => self.end.is_none() && self.ranges[self.current].end.is_some(),
+            State::Done => false,
+        }
+    }
+
+    /// Bring the breakpoint of a stopped thread up to date and resume it, now or
+    /// once all other threads are up to date.
+    fn settle(&mut self, pid: pid_t, signal: i32) -> Result<()> {
+        // Whatever it stopped for. A SIGSTOP still to come does no harm.
+        self.interrupted.remove(&pid);
+        if self.interrupted.is_empty() {
+            self.release_held()?;
+            self.update(pid)?;
+            return self.resume(pid, signal);
+        }
+        self.held.push((pid, signal));
+        self.held_since.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    fn update(&mut self, pid: pid_t) -> Result<()> {
+        if let Some(actual) = self.threads.get_mut(&pid) {
+            if *actual != self.armed {
+                match self.armed {
+                    Some(addr) => ptrace::arm(pid, addr)
+                        .with_context(|| format!("cannot set a hardware breakpoint at 0x{addr:x}"))?,
+                    None => ptrace::disarm(pid)?,
+                }
+                *actual = self.armed;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_held(&mut self) -> Result<()> {
+        self.held_since = None;
+        for (pid, signal) in std::mem::take(&mut self.held) {
+            ignore_vanished(self.update(pid).and_then(|()| self.resume(pid, signal)))?;
+        }
+        Ok(())
+    }
+
+    /// Stop all threads but `pid`, for `settle` to update them.
+    fn interrupt_others(&mut self, pid: pid_t) {
+        let Some(target) = self.target else { return };
+        for &thread in self.threads.keys() {
+            let held = self.held.iter().any(|(p, _)| *p == thread);
+            // The main thread stays behind as a zombie if it exits first.
+            if thread != pid && !held && !ptrace::is_zombie(thread) && ptrace::interrupt(target, thread).is_ok() {
+                self.interrupted.insert(thread);
+            }
+        }
+    }
+
+    fn on_thread_exit(&mut self, pid: pid_t) -> Result<()> {
+        self.threads.remove(&pid);
+        self.held.retain(|(p, _)| *p != pid);
+        if self.interrupted.remove(&pid) && self.interrupted.is_empty() {
+            self.release_held()?;
+        }
+        if self.stepped == Some(pid) {
+            self.stepped = None;
+            self.pending = None;
+            if self.ranges[self.current].end.is_some() || self.current + 1 < self.ranges.len() {
+                log::warn!("[{pid}] exited inside of range {}; no further range is recorded", self.current);
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle a stop; returns the signal to deliver on resume.
+    fn on_stop(&mut self, pid: pid_t, status: i32) -> Result<i32> {
+        let signal = libc::WSTOPSIG(status);
+        match status >> 16 {
+            0 => {}
+            libc::PTRACE_EVENT_EXEC => return self.on_exec(pid).map(|()| 0),
+            kind => return self.on_new_child(pid, kind).map(|()| 0),
+        }
+        if self.target.is_none() {
+            self.detect(pid)?;
+        }
+        if signal == libc::SIGSTOP && self.is_thread(pid) {
+            // The initial stop of a new thread; `settle` sets its breakpoint.
+            self.threads.entry(pid).or_insert(None);
+        }
+        match signal {
+            // Syscall entry or exit (TRACESYSGOOD).
+            s if s == libc::SIGTRAP | 0x80 => {
+                if self.stepped == Some(pid) {
+                    self.on_syscall_stop(pid)?;
+                } else if self.threads.contains_key(&pid)
+                    && self.watching()
+                    && decode::is_map_syscall(ptrace::regs(pid)?.orig_rax)
+                {
+                    match self.state {
+                        State::Tracing => {
+                            self.refresh_maps(pid)?;
+                            self.end = self.resolve_end()?;
+                        }
+                        _ => self.arm_current(pid)?,
+                    }
+                }
+                Ok(0)
+            }
+            libc::SIGTRAP => self.on_trap(pid),
+            // Also the initial stop of every new child.
+            libc::SIGSTOP => Ok(0),
+            // Would stop the target, unless it has a handler.
+            libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU if !ptrace::catches(pid, signal) => Ok(0),
+            _ => self.deliver(pid, signal),
+        }
+    }
+
+    fn deliver(&mut self, pid: pid_t, signal: i32) -> Result<i32> {
+        let rip = ptrace::regs(pid)?.rip;
+        if self.stepped == Some(pid) {
+            if self.pending.as_ref().is_some_and(|(ip, _)| *ip != rip) {
+                self.flush(pid)?;
+            }
+            // The handler must be stepped into. Afterwards, the system call is
+            // decoded again.
+            self.syscall = None;
+            // The handler's frame stores the mask to return to.
+            if self.sigtrap_blocked && ptrace::catches(pid, signal) {
+                ptrace::block_sigtrap(pid, true)?;
+            }
+        }
+        output::emit(pid, &Event::Stopped { signal: signal_name(signal), rip })?;
+        Ok(signal)
+    }
+
+    fn on_exec(&mut self, pid: pid_t) -> Result<()> {
+        let binary = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        output::emit(pid, &Event::Exec { binary })?;
+        if !self.is_final {
+            // Another process replaces a wrapper only if it runs the program.
+            let found = self.classify(pid);
+            if self.target == Some(pid) && found == Match::No {
+                self.target = None;
+                self.threads.clear();
+                self.armed = None;
+            } else if self.target.is_none() || self.target == Some(pid) || found == Match::Program {
+                return self.adopt(pid, found);
+            }
+            return Ok(());
+        }
+        if self.target == Some(pid) {
+            // execve ended all other threads and cleared the debug registers. If
+            // another thread than the first called it, it has changed its id.
+            let caller = ptrace::event_msg(pid)?;
+            let stepping = self.stepped == Some(caller);
+            self.threads = BTreeMap::from([(pid, None)]);
+            self.interrupted.clear();
+            self.held.clear();
+            self.stepped = stepping.then_some(pid);
+            self.armed = None;
+            self.refresh_maps(pid)?;
+            if stepping {
+                let regs = ptrace::regs(pid)?;
+                self.after_exec = Some(regs.rip);
+                self.end = self.resolve_end()?;
+                return self.on_instruction(pid, &regs);
+            }
+            self.arm_current(pid)?;
+        }
+        Ok(())
+    }
+
+    fn on_new_child(&mut self, pid: pid_t, kind: i32) -> Result<()> {
+        let child_pid = ptrace::event_msg(pid)?;
+        let detached = self.releases(child_pid);
+        let parent_pid = pid;
+        let event = match kind {
+            libc::PTRACE_EVENT_FORK => Event::Fork { parent_pid, child_pid, detached },
+            libc::PTRACE_EVENT_VFORK => Event::Vfork { parent_pid, child_pid, detached },
+            libc::PTRACE_EVENT_CLONE => Event::Clone { parent_pid, child_pid, detached },
+            _ => return Ok(()),
+        };
+        Ok(output::emit(pid, &event)?)
+    }
+
+    /// Whether `pid` is a process of no interest, to be detached.
+    fn releases(&self, pid: pid_t) -> bool {
+        self.is_final && !self.is_thread(pid)
+    }
+
+    fn is_thread(&self, pid: pid_t) -> bool {
+        self.target.is_some_and(|t| std::path::Path::new(&format!("/proc/{t}/task/{pid}")).exists())
+    }
+
+    /// Adopt `pid` (which must be stopped) as the target if it matches.
+    fn detect(&mut self, pid: pid_t) -> Result<()> {
+        self.adopt(pid, self.classify(pid))
+    }
+
+    fn classify(&self, pid: pid_t) -> Match {
+        self.probe.as_ref().map_or(Match::Program, |probe| detect::classify(pid, probe))
+    }
+
+    fn adopt(&mut self, pid: pid_t, found: Match) -> Result<()> {
+        if found == Match::No {
+            return Ok(());
+        }
+        self.target = Some(pid);
+        self.threads = BTreeMap::from([(pid, None)]);
+        self.is_final = found == Match::Program;
+        if self.is_final {
+            ptrace::kill_on_exit(pid)?;
+        }
+        self.armed = None;
+        self.unresolved = false;
+        output::set_log_pid(pid);
+        log::info!("[{pid}] is the target");
+        self.refresh_maps(pid)?;
+        self.arm_current(pid)
+    }
+
+    fn on_trap(&mut self, pid: pid_t) -> Result<i32> {
+        let code = ptrace::si_code(pid)?;
+        if let Some(&breakpoint) = self.threads.get(&pid) {
+            let regs = ptrace::regs(pid)?;
+            if code == ptrace::TRAP_HWBKPT && breakpoint == Some(regs.rip) {
+                if self.armed == breakpoint {
+                    self.armed = None;
+                    self.start_range(pid, &regs)?;
+                }
+                // Otherwise, another thread was here first; `settle` clears it.
+                return Ok(0);
+            }
+            // Traps the tracee caused itself: int3 is SI_KERNEL, kill() is <= 0.
+            let own = code <= 0 || code == libc::SI_KERNEL || code == ptrace::TRAP_HWBKPT;
+            if self.stepped == Some(pid) && !own {
+                if code == libc::SIGTRAP && self.after_exec != Some(regs.rip) {
+                    // About to run a signal handler; its frame has a flags image.
+                    ptrace::clear_stored_trap_flag(pid, signal_frame_flags(&regs))?;
+                    // The handler blocks its own signal.
+                    self.sigtrap_blocked = ptrace::block_sigtrap(pid, false)?;
+                    self.pending = None;
+                }
+                return self.on_step(pid, &regs).map(|()| 0);
+            }
+        }
+        // si_code SIGTRAP marks a ptrace notification, not a signal.
+        if code == libc::SIGTRAP {
+            Ok(0)
+        } else {
+            self.deliver(pid, libc::SIGTRAP)
+        }
+    }
+
+    fn start_range(&mut self, pid: pid_t, regs: &user_regs_struct) -> Result<()> {
+        self.fired = true;
+        self.is_final = true;
+        self.sigtrap_blocked = ptrace::block_sigtrap(pid, false)?;
+        self.refresh_maps(pid)?;
+        output::emit(pid, &Event::BpHit { target: self.maps.target(regs.rip), ip: regs.rip })?;
+
+        self.state = State::Tracing;
+        self.stepped = Some(pid);
+        self.steps = 0;
+        self.phase += 1;
+        self.end = self.resolve_end()?;
+        let unresolved = if self.ranges[self.current].end.is_some() { UNRESOLVED } else { 0 };
+        self.emit_phase(pid, Mode::SingleStep, regs.rip, self.end.unwrap_or(unresolved))?;
+        if self.watching() {
+            self.interrupt_others(pid);
+        }
+        self.on_instruction(pid, regs)
+    }
+
+    /// Entry or exit of the system call in `self.syscall`. Unlike the trap after
+    /// a stepped instruction, these stops are not signals, so SIGTRAP may be
+    /// blocked at them.
+    fn on_syscall_stop(&mut self, pid: pid_t) -> Result<()> {
+        let Some(syscall) = &mut self.syscall else { return Ok(()) };
+        let sets_mask = syscall.sets_mask;
+        if !std::mem::replace(&mut syscall.entered, true) {
+            if sets_mask && self.sigtrap_blocked {
+                ptrace::block_sigtrap(pid, true)?;
+            }
+            return Ok(());
+        }
+        self.syscall = None;
+        if sets_mask {
+            self.sigtrap_blocked = ptrace::block_sigtrap(pid, false)?;
+        }
+        let regs = ptrace::regs(pid)?;
+        self.on_step(pid, &regs)
+    }
+
+    /// Report the last instruction, which has been executed.
+    fn flush(&mut self, pid: pid_t) -> Result<()> {
+        match self.pending.take() {
+            Some((_, event)) => Ok(output::emit(pid, &event)?),
+            None => Ok(()),
+        }
+    }
+
+    fn on_step(&mut self, pid: pid_t, regs: &user_regs_struct) -> Result<()> {
+        if self.after_exec.take() == Some(regs.rip) {
+            return Ok(());
+        }
+        self.flush(pid)?;
+        self.steps += 1;
+        // The trap flag used for stepping must not leak into the target, or it
+        // keeps trapping after the range and dies (under wine, of
+        // EXCEPTION_SINGLE_STEP). `pushf` stores it in memory, and wine saves
+        // and restores the flags that way on every NT syscall.
+        if self.after_pushf.take() == Some(regs.rip) {
+            ptrace::clear_stored_trap_flag(pid, regs.rsp)?;
+        }
+        if self.maps_stale {
+            self.refresh_maps(pid)?;
+            self.end = self.resolve_end()?;
+        }
+        // The instruction at END is not part of the range: it has not executed,
+        // and in a rewrite the function there may well start differently.
+        if self.end == Some(regs.rip) {
+            self.phase += 1;
+            self.emit_phase(pid, Mode::Cont, 0, regs.rip)?;
+            self.current += 1;
+            self.stepped = None;
+            self.state = if self.current < self.ranges.len() { State::Waiting } else { State::Done };
+            ptrace::clear_trap_flag(pid, regs)?;
+            if std::mem::take(&mut self.sigtrap_blocked) {
+                ptrace::block_sigtrap(pid, true)?;
+            }
+            return self.arm_current(pid);
+        }
+        self.on_instruction(pid, regs)
+    }
+
+    fn emit_phase(&self, pid: pid_t, mode: Mode, anchor: u64, stop_addr: u64) -> Result<()> {
+        let steps = if mode == Mode::Cont { self.steps } else { 0 };
+        Ok(output::emit(pid, &Event::Phase { phase_number: self.phase, mode, anchor, stop_addr, steps })?)
+    }
+
+    /// Examine the instruction about to execute.
+    fn on_instruction(&mut self, pid: pid_t, regs: &user_regs_struct) -> Result<()> {
+        let mut code = [0; 15];
+        let len = ptrace::read_mem(pid, regs.rip, &mut code);
+        let ip = regs.rip;
+        let event = match decode::decode(regs, &code[..len], |addr, size| ptrace::read_uint(pid, addr, size)) {
+            None => return Ok(()),
+            Some(Op::MapSyscall) => {
+                self.maps_stale = true;
+                return Ok(());
+            }
+            Some(op @ (Op::MaskSyscall | Op::WaitSyscall)) => {
+                self.syscall = Some(SyscallStep { sets_mask: op == Op::MaskSyscall, entered: false });
+                return Ok(());
+            }
+            Some(Op::PushFlags { next }) => {
+                self.after_pushf = Some(next);
+                return Ok(());
+            }
+            Some(Op::Ret { ret_to: None, .. }) => {
+                log::warn!("[{pid}] ret at 0x{ip:x} with unreadable stack");
+                return Ok(());
+            }
+            Some(Op::Ret { ret_to: Some(target), imm }) => {
+                self.learn(pid, [Some(target), None])?;
+                Event::Ret { target, ip, imm }
+            }
+            Some(Op::Call { dest }) => {
+                self.learn(pid, [Some(ip), dest])?;
+                Event::Call { target: self.maps.target(ip), dest: dest.map(|d| self.maps.target(d)), ip }
+            }
+            Some(Op::CallInd { via, dest }) => {
+                self.learn(pid, [Some(ip), dest])?;
+                Event::CallInd { target: self.maps.target(ip), via, dest: dest.map(|d| self.maps.target(d)), ip }
+            }
+        };
+        self.pending = Some((ip, event));
+        Ok(())
+    }
+
+    /// Re-read the map if an address is in no known mapping (another thread
+    /// may have mapped it).
+    fn learn(&mut self, pid: pid_t, addrs: [Option<u64>; 2]) -> Result<()> {
+        if addrs.into_iter().flatten().all(|a| self.maps.knows(a)) {
+            return Ok(());
+        }
+        self.refresh_maps(pid)?;
+        self.end = self.resolve_end()?;
+        Ok(())
+    }
+
+    fn refresh_maps(&mut self, pid: pid_t) -> Result<()> {
+        self.maps_stale = false;
+        let new = ModuleMap::read(pid)?;
+        for m in self.maps.minus(&new) {
+            output::emit(pid, &Event::Munmap { base: m.base, size: m.size })?;
+        }
+        for m in new.minus(&self.maps) {
+            let module = Some(m.name.clone());
+            output::emit(pid, &Event::Mmap { base: m.base, size: m.size, module, offset: m.offset })?;
+        }
+        self.maps = new;
+        Ok(())
+    }
+
+    /// The anchor's current address; None while its module is not mapped.
+    fn resolve(&self, anchor: &Anchor) -> Result<Option<u64>> {
+        let (name, offset) = match anchor {
+            Anchor::Abs(addr) => return Ok(Some(*addr)),
+            Anchor::First => unreachable!("validated to be the first START"),
+            Anchor::Module { name, offset } => (name, Some(*offset)),
+            Anchor::Symbol { name, .. } => (name, None),
+        };
+        let Some(module) = self.maps.image(name) else { return Ok(None) };
+        let offset = match (offset, anchor) {
+            (None, Anchor::Symbol { symbol, .. }) => binary::symbol_offset(module.path.as_ref(), symbol)?,
+            (offset, _) => offset.unwrap_or(0),
+        };
+        Ok(module.base.checked_add(offset))
+    }
+
+    fn resolve_end(&self) -> Result<Option<u64>> {
+        self.ranges[self.current].end.as_ref().map_or(Ok(None), |a| self.resolve(a))
+    }
+
+    /// Arm the breakpoint for the current range's START, or start waiting for
+    /// its module to be mapped.
+    fn arm_current(&mut self, pid: pid_t) -> Result<()> {
+        if self.state != State::Waiting || self.armed.is_some() {
+            return Ok(());
+        }
+        let start = self.ranges[self.current].start.clone();
+        let addr = match &start {
+            Some(Anchor::First) => {
+                // `pid` stands at an exec. In wine mode, skip wrapper scripts.
+                if self.is_final {
+                    let regs = ptrace::regs(pid)?;
+                    self.announce(pid, regs.rip)?;
+                    self.after_exec = Some(regs.rip);
+                    self.start_range(pid, &regs)?;
+                }
+                return Ok(());
+            }
+            Some(anchor @ (Anchor::Module { .. } | Anchor::Symbol { .. })) => {
+                self.refresh_maps(pid)?;
+                self.resolve(anchor)?
+            }
+            Some(anchor) => self.resolve(anchor)?,
+            None => Some(elf_entry(pid).context("cannot determine the entry point")?),
+        };
+        let Some(addr) = addr else {
+            if !self.unresolved {
+                self.unresolved = true;
+                let anchor = start.expect("an unresolved anchor exists");
+                log::warn!("[{pid}] waiting for the module of anchor {anchor} to be mapped");
+                self.interrupt_others(pid);
+            }
+            return Ok(());
+        };
+        self.unresolved = false;
+        self.armed = Some(addr);
+        self.interrupt_others(pid);
+        log::info!("[{pid}] armed range {} at 0x{addr:x}", self.current);
+        self.announce(pid, addr)
+    }
+
+    /// Report PHASE 0, once.
+    fn announce(&mut self, pid: pid_t, anchor: u64) -> Result<()> {
+        if !std::mem::replace(&mut self.announced, true) {
+            self.emit_phase(pid, Mode::Cont, anchor, 0)?;
+        }
+        Ok(())
+    }
+}
+
+/// A tracee can be killed at any time, even while stopped; its exit status is
+/// still to come.
+fn ignore_vanished(result: Result<()>) -> Result<()> {
+    match result {
+        Err(e) if e.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error) == Some(libc::ESRCH) => {
+            log::debug!("a thread vanished while stopped");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// `load base + e_entry` of the main executable, from the auxiliary vector.
+fn elf_entry(pid: pid_t) -> Result<u64> {
+    let auxv = std::fs::read(format!("/proc/{pid}/auxv"))?;
+    // 32-bit processes have 32-bit entries; EI_CLASS tells which.
+    let mut class = [0; 5];
+    io::Read::read_exact(&mut std::fs::File::open(format!("/proc/{pid}/exe"))?, &mut class)?;
+    let word = if class[4] == 1 { 4 } else { 8 };
+    let int = |b: &[u8]| b.iter().rev().fold(0u64, |n, &x| n << 8 | u64::from(x));
+    auxv.chunks_exact(2 * word)
+        .find(|e| int(&e[..word]) == libc::AT_ENTRY)
+        .map(|e| int(&e[word..]))
+        .context("no AT_ENTRY in the auxiliary vector")
+}
+
+/// Address of the saved EFLAGS, at the first instruction of a signal handler.
+fn signal_frame_flags(regs: &user_regs_struct) -> u64 {
+    match (regs.cs, regs.rcx) {
+        // 32-bit without SA_SIGINFO: struct sigcontext_32 follows pretcode and sig.
+        (0x23, 0) => regs.rsp + 8 + 64,
+        // 32-bit: the third argument, struct ucontext_ia32.
+        (0x23, ucontext) => ucontext + 20 + 64,
+        // 64-bit: the third argument, struct ucontext.
+        _ => regs.rdx + 40 + 17 * 8,
+    }
+}
+
+fn signal_name(signal: i32) -> String {
+    const NAMES: [&str; 31] = [
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM",
+        "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF",
+        "WINCH", "IO", "PWR", "SYS",
+    ];
+    match NAMES.get(signal as usize - 1) {
+        Some(name) => format!("SIG{name}"),
+        None => format!("SIGRT{}", signal - 32),
+    }
+}

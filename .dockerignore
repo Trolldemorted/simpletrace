@@ -1,0 +1,8 @@
+# Only what the Dockerfile copies: other changes neither end up in the build
+# context nor invalidate cached layers.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!.claude/skills/simpletrace
+**/target

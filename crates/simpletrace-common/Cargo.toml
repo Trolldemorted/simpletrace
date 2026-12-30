@@ -1,0 +1,10 @@
+[package]
+name = "simpletrace-common"
+description = "Trace events shared by simpletrace, which writes them, and simpletrace-diff, which reads them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true

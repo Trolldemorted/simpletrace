@@ -1,0 +1,16 @@
+[package]
+name = "simpletrace"
+description = "ptrace-based call/ret tracer for PE32 binaries under wine and native Linux ELF binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+simpletrace-common.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+humantime = "2"
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "instr_info"] }
+libc = "0.2"
+log = { version = "0.4", features = ["std"] }
+object.workspace = true

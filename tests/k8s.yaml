@@ -1,0 +1,46 @@
+# Pods for running e2e.sh in Kubernetes. The image needs the e2e.sh
+# prerequisites and this repository, with a release build, in /repo.
+#
+#   kubectl apply -f tests/k8s.yaml
+#   kubectl exec simpletrace-ptrace -- /repo/tests/e2e.sh native wine full
+#   kubectl exec simpletrace-restricted -- /repo/tests/e2e.sh native wine full
+apiVersion: v1
+kind: Pod
+metadata:
+  name: simpletrace-ptrace
+spec:
+  restartPolicy: Never
+  containers:
+    - name: test
+      image: localhost/simpletrace-test:1
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+        appArmorProfile: {type: RuntimeDefault}
+        capabilities:
+          drop: [ALL]
+          add: [SYS_PTRACE]
+---
+# No capabilities at all: tracing one's own children does not need any.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: simpletrace-restricted
+spec:
+  restartPolicy: Never
+  containers:
+    - name: test
+      image: localhost/simpletrace-test:1
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+      env:
+        - {name: HOME, value: /tmp}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        allowPrivilegeEscalation: false
+        seccompProfile: {type: RuntimeDefault}
+        appArmorProfile: {type: RuntimeDefault}
+        capabilities:
+          drop: [ALL]
