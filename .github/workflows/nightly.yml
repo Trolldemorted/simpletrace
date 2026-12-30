@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-multilib gcc-mingw-w64-i686 wine wine32:i386
+          sudo apt-get install -y -qq gcc-multilib gdb gcc-mingw-w64-i686 wine wine32:i386
           # Ubuntu 24.04 packages version 1, which is too old for tests/schema.py.
           python3 -m pip install -q --user --break-system-packages pydantic==2.12.5
           cargo build --release

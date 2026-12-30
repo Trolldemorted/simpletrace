@@ -65,7 +65,12 @@ pub enum Stop {
     Timeout,
     TargetKilled,
     Interrupted,
-    SignalLoop { signal: i32, rip: u64 },
+    SignalLoop {
+        signal: i32,
+        rip: u64,
+    },
+    /// All ranges are over, and the target runs on by itself.
+    Detached,
     ExecFailed,
     PtraceDenied,
 }
@@ -124,6 +129,10 @@ pub struct Tracer<'a> {
     /// `interrupted`: they must not get to START before it is set everywhere.
     held: Vec<(pid_t, i32)>,
     held_since: Option<Instant>,
+    /// Leave the target alone after the last range.
+    detach: bool,
+    /// Doing so: every tracee was asked to stop, and is detached once it does.
+    detaching: bool,
     max_repeated_faults: u64,
     /// The last fault of each thread and how often it came in a row.
     faults: BTreeMap<pid_t, (Fault, u64)>,
@@ -166,6 +175,7 @@ impl<'a> Tracer<'a> {
         ranges: Vec<TraceRange>,
         probe: Option<String>,
         launcher: pid_t,
+        detach: bool,
         max_repeated_faults: u64,
         report: &'a mut Report,
     ) -> Self {
@@ -180,6 +190,8 @@ impl<'a> Tracer<'a> {
             interrupted: BTreeSet::new(),
             held: Vec::new(),
             held_since: None,
+            detach,
+            detaching: false,
             max_repeated_faults,
             faults: BTreeMap::new(),
             signal_loop: None,
@@ -205,7 +217,7 @@ impl<'a> Tracer<'a> {
 
     pub fn run(&mut self, duration: Option<Duration>) -> Result<Stop> {
         let result = self.event_loop(duration.map(|d| Instant::now() + d));
-        if !matches!(result, Ok(Stop::ExecFailed | Stop::PtraceDenied)) {
+        if !matches!(result, Ok(Stop::ExecFailed | Stop::PtraceDenied | Stop::Detached)) {
             let exited = matches!(result, Ok(Stop::TargetExited | Stop::BpNeverFired | Stop::TargetKilled));
             self.shutdown(!exited);
         }
@@ -244,6 +256,10 @@ impl<'a> Tracer<'a> {
             if let Some(Fault { signal, rip, .. }) = self.signal_loop {
                 return Ok(Stop::SignalLoop { signal, rip });
             }
+            if self.detaching && ptrace::tracees(self.target.unwrap_or(self.launcher)).is_empty() {
+                self.report.update(|status| status.target.state = TargetState::Detached);
+                return Ok(Stop::Detached);
+            }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(Stop::Timeout);
             }
@@ -275,16 +291,28 @@ impl<'a> Tracer<'a> {
                     });
                 }
                 self.on_thread_exit(pid)?;
+                if self.is_over() {
+                    self.start_detaching()?;
+                }
                 continue;
             }
             if status >> 8 == libc::SIGSTOP && !self.threads.contains_key(&pid) {
                 // A new child inherits the flags of a stepped parent.
                 let _ = ptrace::regs(pid).and_then(|regs| ptrace::clear_trap_flag(pid, &regs));
             }
-            let handled = if status >> 8 == libc::SIGSTOP && self.releases(pid) {
+            let handled = if self.detaching {
+                self.detach_stopped(pid, status)
+            } else if status >> 8 == libc::SIGSTOP && self.releases(pid) {
                 ptrace::resume(pid, Resume::Detach, 0).map_err(Into::into)
             } else {
-                self.on_stop(pid, status).and_then(|signal| self.settle(pid, signal))
+                match self.on_stop(pid, status) {
+                    Ok(signal) if self.is_over() => {
+                        self.held.push((pid, signal));
+                        self.start_detaching()
+                    }
+                    Ok(signal) => self.settle(pid, signal),
+                    Err(e) => Err(e),
+                }
             };
             ignore_vanished(handled)?;
         }
@@ -314,6 +342,63 @@ impl<'a> Tracer<'a> {
                 pid => waiting.retain(|&p| p != pid),
             }
         }
+    }
+
+    /// Whether to start detaching: nothing more will be recorded, because the
+    /// last range is over or the thread exited inside of its range.
+    fn is_over(&self) -> bool {
+        let over = match self.state {
+            State::Waiting => false,
+            State::Tracing => self.stepped.is_none(),
+            State::Done => true,
+        };
+        self.detach && !self.detaching && over
+    }
+
+    /// Ask all tracees to stop, because only a stopped one can be detached.
+    ///
+    /// The stopped ones are asked, too, so that every tracee goes through
+    /// `detach_stopped`. They report the SIGSTOP before they execute anything.
+    fn start_detaching(&mut self) -> Result<()> {
+        self.detaching = true;
+        self.interrupted.clear();
+        self.held_since = None;
+        for (process, thread) in ptrace::tracees(self.target.unwrap_or(self.launcher)) {
+            // It may have exited by now.
+            let _ = ptrace::interrupt(process, thread);
+        }
+        for (pid, signal) in std::mem::take(&mut self.held) {
+            ignore_vanished(ptrace::resume(pid, Resume::Cont, signal).map_err(Into::into))?;
+        }
+        Ok(())
+    }
+
+    /// Detach a tracee that has stopped as asked; otherwise, let it go on to there.
+    fn detach_stopped(&mut self, pid: pid_t, status: i32) -> Result<()> {
+        // Would kill the target if it was hit without a tracer.
+        ptrace::disarm(pid)?;
+        let signal = libc::WSTOPSIG(status);
+        let signal = match signal {
+            _ if status >> 16 != 0 => 0,
+            // `interrupt_others` may have asked, too, or this is the initial stop of
+            // a new child. A SIGSTOP left over would stop the target for good.
+            libc::SIGSTOP if ptrace::is_pending(pid, libc::SIGSTOP) => 0,
+            libc::SIGSTOP => return Ok(ptrace::resume(pid, Resume::Detach, 0)?),
+            libc::SIGTRAP => {
+                let breakpoint = self.threads.get(&pid).copied().flatten();
+                let code = ptrace::si_code(pid)?;
+                let hit = code == ptrace::TRAP_HWBKPT && breakpoint == Some(ptrace::regs(pid)?.rip);
+                if hit || code == libc::SIGTRAP {
+                    0
+                } else {
+                    signal
+                }
+            }
+            s if s == libc::SIGTRAP | 0x80 => 0,
+            libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU if !ptrace::catches(pid, signal) => 0,
+            _ => signal,
+        };
+        Ok(ptrace::resume(pid, Resume::Cont, signal)?)
     }
 
     fn resume(&self, pid: pid_t, signal: i32) -> Result<()> {
@@ -488,17 +573,15 @@ impl<'a> Tracer<'a> {
     }
 
     /// Notice a target that faults forever, because its handler returns to the
-    /// faulting instruction without having fixed anything.
+    /// faulting instruction without having fixed anything. It does not matter
+    /// whether the CPU raised the signal or the target itself, e.g. by `raise`:
+    /// then `si_addr` is made up of the sender's ids, which do not change either.
     fn count_fault(&mut self, pid: pid_t, signal: i32, regs: &user_regs_struct) -> Result<()> {
         const FAULTS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP];
         if self.max_repeated_faults == 0 || !self.threads.contains_key(&pid) || !FAULTS.contains(&signal) {
             return Ok(());
         }
         let info = ptrace::siginfo(pid)?;
-        // Sent by kill() and the like.
-        if info.si_code <= 0 {
-            return Ok(());
-        }
         let fault = Fault { signal, rip: regs.rip, rsp: regs.rsp, addr: unsafe { info.si_addr() } as u64 };
         let (last, count) = self.faults.entry(pid).or_insert((fault, 0));
         if *last != fault {

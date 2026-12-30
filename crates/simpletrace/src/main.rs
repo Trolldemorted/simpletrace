@@ -125,12 +125,14 @@ fn run(args: Args, launch: Launch, report: &mut Report) -> Result<(Outcome, Stri
     log::info!("[{pid}] launched {:?}", launch.command);
 
     let duration = (args.duration > 0).then(|| Duration::from_secs(args.duration));
-    let stop = Tracer::new(args.trace, launch.probe, pid, args.max_repeated_faults, report).run(duration)?;
+    let stop =
+        Tracer::new(args.trace, launch.probe, pid, args.detach, args.max_repeated_faults, report).run(duration)?;
     let status = report.status();
     let counts = format!("{} of {} ranges completed", status.completed, status.requested);
     Ok(match stop {
-        Stop::TargetExited if status.is_complete() => (Outcome::Success, String::new()),
+        Stop::TargetExited | Stop::Detached if status.is_complete() => (Outcome::Success, String::new()),
         Stop::TargetExited => (Outcome::Incomplete, format!("target exited with {counts}")),
+        Stop::Detached => (Outcome::Incomplete, format!("target detached with {counts}")),
         Stop::BpNeverFired => (Outcome::BpNeverFired, "target exited without reaching the first START".into()),
         Stop::Timeout => (Outcome::TimeoutAbort, format!("--duration expired with {counts}")),
         Stop::TargetKilled => (Outcome::TargetKilled, format!("target was killed by a signal with {counts}")),

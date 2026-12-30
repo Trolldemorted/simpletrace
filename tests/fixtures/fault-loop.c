@@ -1,6 +1,6 @@
 // Fixture, native and PE32: faults forever, because the handler returns without
 // fixing anything. argv[1] = "finite": gives up after 500 faults, and faults at
-// 20000 different addresses first.
+// 20000 different addresses first. "raise" (native): sends itself the signal.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +53,10 @@ int main(int argc, char **argv)
         limit = 500;
         walk();
     }
+#ifndef _WIN32
+    while (argc > 1 && !strcmp(argv[1], "raise"))
+        raise(SIGSEGV);
+#endif
     fault();
     return 1;
 }

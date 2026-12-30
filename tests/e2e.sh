@@ -40,6 +40,15 @@ trace() { # NAME EXPECTED_EXIT_CODE ARGS...
     [ "$want" != 0 ] && [ "$want" != 1 ] || tail -n 1 "$name.out" | grep -qF "\"status\":$(cat "$name.status")" ||
         { echo "FAIL  $name: --status differs from OUTCOME"; failed=1; }
 }
+survives() { # NAME: the target of test NAME was detached, and ends well by itself (it writes NAME.done)
+    status "$1" '"outcome":"SUCCESS".*"state":"DETACHED"'
+    for _ in $(seq 200); do
+        [ -s "$1.done" ] && return
+        sleep 0.1
+    done
+    echo "FAIL  $1: the target did not survive"
+    failed=1
+}
 status() { # NAME PATTERN: the --status file of test NAME contains PATTERN
     grep -q -- "$2" "$1.status" && echo "ok    $1: $2" || { echo "FAIL  $1: no $2 in $(cat "$1.status")"; failed=1; }
 }
@@ -147,6 +156,8 @@ native() {
     trace fault-loop-outside 1 --trace 0x1 ./faults
     expect fault-loop-outside '"outcome":"SIGNAL_LOOP"'
     trace fault-limit 1 --max-repeated-faults 100 --trace 'faults!fault' ./faults
+    trace fault-raised 1 --trace 'faults!main' ./faults -- raise
+    status fault-raised '"outcome":"SIGNAL_LOOP"'
     trace fault-finite 0 --trace 'faults!fault' ./faults -- finite
     duration=3 trace fault-unlimited 1 --max-repeated-faults 0 --trace 'faults!fault' ./faults
     expect fault-unlimited '"outcome":"TIMEOUT_ABORT"'
@@ -184,6 +195,31 @@ native() {
     status live-TERM '"outcome":"INTERRUPTED".*COMPLETED.*"state":"KILLED"'
     status live-KILL '"outcome":null'
     [ -z "$(ls ./*.tmp 2>/dev/null)" ] || { echo "FAIL  status: temporary files left"; failed=1; }
+
+    # --detach leaves the target running, whatever its threads and children do.
+    gcc -O1 -pthread -o detach "$fixtures/detach.c"
+    local pid
+    for i in 1 2 3 4 5 6; do
+        trace "detach-$i" 0 --detach --trace 'detach!hot:detach!cold' --trace 'detach!hot:detach!cold' \
+            ./detach -- 1 "detach-$i.done" $([ "$i" -gt 3 ] && echo early)
+        survives "detach-$i"
+    done
+    # A thread that ends its range by exiting.
+    trace detach-endless 0 --detach --trace 'threads!first' ./threads -- exit
+    # Another debugger can take over.
+    trace detach-gdb 0 --detach --trace 'detach!hot:detach!cold' ./detach -- 4 detach-gdb.done
+    pid=$(sed 's/.*"target":{"pid":\([0-9]*\).*/\1/' detach-gdb.status)
+    ! grep -h '^State:.[tT]\|^TracerPid:.[^0]' /proc/"$pid"/task/*/status || { echo "FAIL  detach-gdb: not released"; failed=1; }
+    if command -v gdb >/dev/null; then
+        check gdb-attach 0 gdb -nx -batch -p "$pid" -ex 'break cold' -ex continue -ex bt -ex 'delete' -ex detach
+        expect gdb-attach 'hit Breakpoint 1.*cold'
+    else
+        echo "skip  gdb-attach: no gdb"
+    fi
+    survives detach-gdb
+    # Not before the range is over.
+    duration=2 trace detach-timeout 1 --detach --trace 0x1 ./sleeper
+    status detach-timeout '"outcome":"TIMEOUT_ABORT".*"state":"KILLED"'
 
     # A trace with anything that the format does not define is not compared.
     unknown() { # NAME SED_SCRIPT MESSAGE
@@ -292,6 +328,12 @@ wine_tests() {
     trace via-start 0 orig.exe --trace 'orig.exe!_traced:orig.exe!_finish' -- wine start /wait orig.exe
     trace other-case 0 Mixed.exe --trace 'mixed.EXE!_traced:Mixed.exe!_finish' -- wine ./MIXED.exe
     compare via-cmd-equal 0 via-cmd.out via-start.out
+
+    $cc -O1 -o detach.exe "$fixtures/detach.c"
+    for i in 1 2 3; do
+        trace "detach-$i" 0 --detach --trace 'detach.exe!_hot:detach.exe!_cold' detach.exe -- wine ./detach.exe 2 "detach-$i.done"
+        survives "detach-$i"
+    done
 
     # Only worker threads enter the ranges; one of them loads the DLL.
     $cc -O1 -o thr.exe "$fixtures/threads-pe.c"

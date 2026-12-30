@@ -102,11 +102,20 @@ fn status_field(pid: pid_t, name: &str) -> Option<String> {
     status.lines().find_map(|l| Some(l.strip_prefix(name)?.trim().to_string()))
 }
 
+fn has_signal(pid: pid_t, set: &str, signal: i32) -> bool {
+    status_field(pid, set)
+        .and_then(|mask| u64::from_str_radix(&mask, 16).ok())
+        .is_some_and(|mask| mask >> (signal - 1) & 1 == 1)
+}
+
 /// Whether the tracee has a handler for `signal`.
 pub fn catches(pid: pid_t, signal: i32) -> bool {
-    status_field(pid, "SigCgt:")
-        .and_then(|mask| u64::from_str_radix(&mask, 16).ok())
-        .is_some_and(|caught| caught >> (signal - 1) & 1 == 1)
+    has_signal(pid, "SigCgt:", signal)
+}
+
+/// Whether `signal` was sent to this very thread and is still to come.
+pub fn is_pending(pid: pid_t, signal: i32) -> bool {
+    has_signal(pid, "SigPnd:", signal)
 }
 
 pub fn is_zombie(pid: pid_t) -> bool {
@@ -200,6 +209,20 @@ pub fn interrupt(process: pid_t, thread: pid_t) -> io::Result<()> {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// All threads and processes that this process traces, as (process, thread).
+/// Of processes other than `target`, only the main thread is looked at.
+pub fn tracees(target: pid_t) -> Vec<(pid_t, pid_t)> {
+    let ids = |path: &str| -> Vec<pid_t> {
+        let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+        entries.filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+    };
+    let me = std::process::id().to_string();
+    let threads = ids(&format!("/proc/{target}/task")).into_iter().map(|thread| (target, thread));
+    let processes = ids("/proc").into_iter().filter(|&p| p != target).map(|p| (p, p));
+    let traced = |pid| status_field(pid, "TracerPid:").as_ref() == Some(&me) && !is_zombie(pid);
+    threads.chain(processes).filter(|&(_, thread)| traced(thread)).collect()
 }
 
 /// Break on execution of `addr`: DR7 = L0, with R/W0 and LEN0 zero.

@@ -28,6 +28,12 @@ simpletrace --format ndjson --duration 600 --trace 0x63c947:0x63ca80 Game.exe --
 simpletrace-diff a.trace b.trace; echo $?
 ```
 
+If the program should go on after the last range (a game that never exits, or to
+attach gdb to it), add `--detach`: simpletrace then exits as soon as the last range is
+over and leaves the program running untraced; its pid is `.target.pid` of the
+`--status` file. Redirect stdout and stderr to files then, because the program keeps
+them open, and end the program yourself when you are done.
+
 Quote `--trace` values: `!` triggers history expansion in interactive shells.
 In ndjson mode the program's own stdout goes to stderr, so redirecting stdout
 gives a clean trace.
@@ -78,7 +84,7 @@ jq '{outcome, message, ranges, target}' a.json    # which range is missing, and 
 |---|---|
 | `INCOMPLETE` | a START or END was not reached; `ranges` shows which |
 | `BP_NEVER_FIRED` | START was never executed: wrong address, relocated module (use `module!0x...`), or the program did not take that path |
-| `TIMEOUT_ABORT` | `--duration` ran out. Fine if all ranges were completed, e.g. for a game that never exits; otherwise raise it, or shorten the range |
+| `TIMEOUT_ABORT` | `--duration` ran out. Fine if all ranges were completed, e.g. for a game that never exits; otherwise raise it, or shorten the range. `--detach` avoids the wait |
 | `SIGNAL_LOOP` | the program faulted 10,000 times at the same place, because its handler returns without fixing the cause. A real hang of the program, or a side effect of its environment; `--max-repeated-faults` changes the limit |
 | `TARGET_KILLED` | the program died of a signal |
 | `INTERRUPTED` | simpletrace got SIGTERM, SIGINT, ... |

@@ -115,7 +115,7 @@ class RangeStatus(Strict):
 
 class TargetStatus(Strict):
     pid: Optional[int]
-    state: Literal["NOT_FOUND", "RUNNING", "EXITED", "SIGNALED", "KILLED"]
+    state: Literal["NOT_FOUND", "RUNNING", "EXITED", "SIGNALED", "DETACHED", "KILLED"]
     exit_code: Optional[int]
     signal: Optional[str]
 

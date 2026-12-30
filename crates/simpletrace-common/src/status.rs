@@ -26,9 +26,9 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Outcome {
-    /// The target exited, and all ranges were completed.
+    /// The target exited or was detached, and all ranges were completed.
     Success,
-    /// The target exited, but not all ranges were completed.
+    /// The target exited or was detached, but not all ranges were completed.
     Incomplete,
     /// The target exited without reaching any START.
     BpNeverFired,
@@ -93,6 +93,8 @@ pub enum TargetState {
     Exited,
     /// Killed by a signal that did not come from the tracer.
     Signaled,
+    /// Left running after the last range, see `--detach`.
+    Detached,
     /// Killed by the tracer.
     Killed,
 }

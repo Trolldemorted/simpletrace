@@ -51,6 +51,23 @@ is recorded.
 Which of several threads gets to START first can differ between runs. If they do
 different work there, choose a START that only one of them reaches.
 
+### Letting the target run on
+
+With `--detach`, simpletrace stops recording once the last range is over, detaches from
+the target and exits (exit code 0 if all ranges were completed). The target runs on
+at full speed without breakpoints, and another debugger can attach, as in
+`gdb -p "$(jq .target.pid a.json)"` with `--status a.json`. Without `--detach`,
+simpletrace waits for the target to exit and reports its signals until then.
+
+* The last range needs an END; without one it lasts until its thread exits.
+* The target is only spared once the ranges are over. If `--duration` expires or
+  simpletrace is stopped before, it is killed.
+* The target keeps the standard streams it inherited. A caller that reads
+  simpletrace's stderr (or, in text mode, stdout) through a pipe does not see the end of
+  it before the target exits: redirect to files.
+* If a container was started for simpletrace alone, it ends with it, and the target too.
+* gdb needs the permission to attach: `SYS_PTRACE`, or `kernel.yama.ptrace_scope` = 0.
+
 ### Before main
 
 | From | Covers |
@@ -147,14 +164,15 @@ simpletrace itself was killed. If the command line cannot be parsed at all (exit
 
 * All requested ranges ran from START to END if `completed` equals `requested`,
   whatever the outcome.
-* `outcome`: `SUCCESS`, `INCOMPLETE` (the target exited before all ranges were
+* `outcome`: `SUCCESS`, `INCOMPLETE` (the target exited or was detached before all ranges were
   completed), `BP_NEVER_FIRED` (no START was reached), `TIMEOUT_ABORT`,
   `TARGET_KILLED` (by a signal), `SIGNAL_LOOP`, `INTERRUPTED` (simpletrace got a
   signal), `EXEC_FAILED`, `PTRACE_DENIED`, `INVALID_ARGUMENTS`, `INTERNAL`.
 * State of a range: `WAITING` (START not reached), `TRACING`, `COMPLETED`,
   `INCOMPLETE` (END not reached).
 * State of the target: `NOT_FOUND`, `RUNNING`, `EXITED` (with `exit_code`),
-  `SIGNALED` (with `signal`), `KILLED` (by simpletrace).
+  `SIGNALED` (with `signal`), `DETACHED` (left running, see `--detach`), `KILLED` (by
+  simpletrace).
 
 The same object is the `status` of the `OUTCOME` event that ends every orderly ndjson
 recording, whatever the log level; `simpletrace-diff` needs that event. In text mode,
@@ -186,7 +204,8 @@ itself gets killed.
 
 A target whose signal or exception handler returns to a faulting instruction without
 having fixed anything faults forever. After 10,000 identical faults in a row (same
-thread, signal, instruction, stack pointer and address) it is killed, too, and the
+thread, signal, instruction, stack pointer and address) it is killed, too, whether
+the CPU raised the signal or the target itself, e.g. by `raise(SIGSEGV)`. The
 outcome is `SIGNAL_LOOP`. `--max-repeated-faults` changes the limit; 0 turns it off,
 e.g. for a program that emulates memory accesses in a handler.
 
