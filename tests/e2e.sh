@@ -145,6 +145,19 @@ native() {
     duration=3 trace fault-unlimited 1 --max-repeated-faults 0 --trace 'faults!fault' ./faults
     expect fault-unlimited OUTCOME=TIMEOUT_ABORT
 
+    # A trace with anything that the format does not define is not compared.
+    unknown() { # NAME SED_SCRIPT MESSAGE
+        sed "$2" prog-a.out >"unknown-$1.trace"
+        compare "unknown-$1-rejected" 2 prog-a.out "unknown-$1.trace"
+        grep -q "^simpletrace-diff: \`unknown-$1.trace\`: line [0-9]*: $3\$" "unknown-$1-rejected.err" ||
+            { echo "FAIL  unknown-$1: $(cat "unknown-$1-rejected.err")"; failed=1; }
+    }
+    unknown field 's/^{"kind":"CALL",/&"totally_new_field":1,/' 'unknown field `totally_new_field` in CALL'
+    unknown nested 's/^\({"kind":"CALL".*\)"offset":/\1"extra":1,"offset":/' 'unknown field `extra` in CALL'
+    unknown log 's/^{"kind":"LOG",/&"new":1,/' 'unknown field `new` in LOG'
+    unknown kind 's/^{"kind":"EXEC"/{"kind":"NEW"/' 'unknown event kind `NEW`'
+    unknown missing 's/,"pid":[0-9]*//' 'missing field `pid` in [A-Z]*'
+
     # The verdict does not depend on the log level.
     SIMPLETRACE_LOG=off trace quiet 0 --trace 'prog!traced' ./prog
     compare quiet-equal 0 quiet.out endless-1.out

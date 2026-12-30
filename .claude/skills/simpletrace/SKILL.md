@@ -94,7 +94,7 @@ JSON are decimal; the diff prints them in hex.
 |---|---|
 | 0 | equivalent |
 | 1 | divergence, or an incomplete recording on either side: START or END not reached, or cut short; also if `--only`/`--ignore` leave nothing to compare |
-| 2 | error, or a trace in which no START was reached at all |
+| 2 | error, or a trace in which no START was reached at all. `unknown field ...` or `unknown event kind ...`: another version of simpletrace wrote the trace; record again with the one that belongs to this `simpletrace-diff` |
 
 ```sh
 # Two native runs. Turn off ASLR when recording (needed for JIT code, too); the

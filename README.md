@@ -122,6 +122,12 @@ need `setarch -R` as well.
 `RET_N` rows with instruction addresses, and logs to stderr. `--format ndjson`
 prints one JSON event per line, including the log; the target's own stdout then
 goes to stderr. The schema is described by `crates/simpletrace-common` and `tests/schema.py`.
+
+`simpletrace-diff` checks every line of a trace against that format. A field or event
+kind that it does not know, at any level, and a missing field are errors (exit code
+2) that name the file, the line and the field, for example if a newer version wrote
+the trace. Nothing is dropped silently.
+
 Where the API description left room:
 
 * `EXIT.code` is the raw `waitpid` status word.

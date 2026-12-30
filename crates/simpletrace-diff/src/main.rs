@@ -280,10 +280,10 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
     let count = text.lines().count();
     for (i, json) in text.lines().enumerate() {
         let line = i + 1;
-        let event = match Event::from_json(json) {
-            Ok(event) => event,
+        let (event, pid) = match Event::from_json(json) {
+            Ok(read) => read,
             // The tracer may have been killed while writing the last line.
-            Err(_) if line == count && !text.ends_with('\n') => break,
+            Err(e) if e.is_eof() && line == count && !text.ends_with('\n') => break,
             Err(e) => bail!("line {line}: {e}"),
         };
         let (op, site, dest) = match event {
@@ -298,7 +298,7 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
                 continue;
             }
             Event::BpHit { target, .. } => {
-                traced = Event::read_pid(json);
+                traced = Some(pid);
                 if let Some(range) = ranges.last_mut() {
                     range.unfinished = filter.finish();
                 }
@@ -324,7 +324,7 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
                 (Op::Ret, site, None)
             }
             Event::Exit { code } => {
-                if traced.is_some() && traced == Event::read_pid(json) {
+                if traced == Some(pid) {
                     exit = Some(code);
                 }
                 continue;
@@ -481,9 +481,10 @@ mod tests {
 {{"kind":"RET","target":{}}}
 "#,
             base + offset + 5
-        );
+        )
+        .replace("}\n", ",\"timestamp\":\"\",\"pid\":1}\n");
         if end {
-            s += "{\"kind\":\"PHASE\",\"phase_number\":2,\"mode\":\"CONT\",\"anchor\":0,\"stop_addr\":2,\"steps\":9}\n";
+            s += "{\"kind\":\"PHASE\",\"phase_number\":2,\"mode\":\"CONT\",\"anchor\":0,\"stop_addr\":2,\"steps\":9,\"timestamp\":\"\",\"pid\":1}\n";
             s += &completion(1, 1);
         }
         s
@@ -534,10 +535,7 @@ mod tests {
     #[test]
     fn endless_ranges_compare_the_exit_status() {
         let base = trace("a.exe", 0x40_0000, 16, 1, false).replace(r#""stop_addr":2"#, r#""stop_addr":0"#);
-        let ended = |pid: i32, code| {
-            let start = base.replace(r#"{"kind":"BP_HIT","#, r#"{"kind":"BP_HIT","pid":1,"#);
-            format!("{start}{}\n{}", Event::Exit { code }.to_json(pid, ""), completion(1, 1))
-        };
+        let ended = |pid: i32, code| format!("{base}{}\n{}", Event::Exit { code }.to_json(pid, ""), completion(1, 1));
         assert!(!diverges(&ended(1, 0), &ended(1, 0), &[]));
         assert!(diverges(&ended(1, 0), &ended(1, 256), &[]));
         assert!(!diverges(&ended(2, 0), &ended(2, 256), &[]), "another process");
@@ -580,5 +578,8 @@ mod tests {
         let good = trace("a.exe", 0, 16, 1, true);
         assert!(parse(&format!("{good}{{\"ki"), &args(&[]), &[]).is_ok());
         assert!(parse(&format!("{{\"ki\n{good}"), &args(&[]), &[]).is_err());
+        // Wrong, not cut off.
+        let last = Event::Exit { code: 0 }.to_json(1, "").replace("code", "new");
+        assert!(parse(&format!("{good}{last}"), &args(&[]), &[]).is_err());
     }
 }

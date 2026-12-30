@@ -1,18 +1,20 @@
 //! The trace format: one JSON event per line, written by `simpletrace` and read
 //! by `simpletrace-diff`.
 //!
-//! The field names and types are a contract with
-//! `p3pyutil/trace_events.py`, which rejects unknown keys: do not add fields
-//! here without changing the consumer first.
+//! The field names and types are a contract with all readers. They reject what
+//! they do not know (`Event::from_json` does, and so may others), so a new field
+//! breaks older ones.
 
 pub mod anchor;
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Target {
     Raw { raw: u64 },
     Module { module: String, offset: u64 },
@@ -29,7 +31,7 @@ pub enum Mode {
 /// Fields marked `skip` are only used by the tracer's text format; they are not
 /// part of the JSON and are 0 or false after reading.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum Event {
     Exec {
         binary: String,
@@ -64,6 +66,7 @@ pub enum Event {
     },
     Call {
         target: Target,
+        #[serde(deserialize_with = "nullable")]
         dest: Option<Target>,
         #[serde(skip)]
         ip: u64,
@@ -71,6 +74,7 @@ pub enum Event {
     CallInd {
         target: Target,
         via: String,
+        #[serde(deserialize_with = "nullable")]
         dest: Option<Target>,
         #[serde(skip)]
         ip: u64,
@@ -96,6 +100,7 @@ pub enum Event {
     Mmap {
         base: u64,
         size: u64,
+        #[serde(deserialize_with = "nullable")]
         module: Option<String>,
         offset: u64,
     },
@@ -157,19 +162,34 @@ impl Event {
         serde_json::to_string(&Line { event: self, timestamp, pid }).expect("events always serialize")
     }
 
-    /// Read one line. Unknown event kinds are errors.
-    pub fn from_json(line: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(line)
+    /// Read one line: the event and its `pid`. Anything that the format does not
+    /// define is an error, because it means that the reader misses something.
+    pub fn from_json(line: &str) -> serde_json::Result<(Self, i32)> {
+        let mut fields: Map<String, Value> = serde_json::from_str(line)?;
+        let kind = fields.get("kind").and_then(Value::as_str).unwrap_or("an event without kind").to_string();
+        let result = take::<String>(&mut fields, "timestamp")
+            .and_then(|_| take(&mut fields, "pid"))
+            .and_then(|pid| Ok((Event::deserialize(Value::Object(fields))?, pid)));
+        result.map_err(|e| {
+            // serde appends the list of all known fields.
+            let message = e.to_string();
+            let message = message.split(", expected ").next().unwrap_or_default();
+            if message == format!("unknown variant `{kind}`") {
+                return serde_json::Error::custom(format!("unknown event kind `{kind}`"));
+            }
+            serde_json::Error::custom(format!("{message} in {kind}"))
+        })
     }
+}
 
-    /// The `pid` of a line.
-    pub fn read_pid(line: &str) -> Option<i32> {
-        #[derive(Deserialize)]
-        struct Pid {
-            pid: i32,
-        }
-        serde_json::from_str::<Pid>(line).ok().map(|p| p.pid)
-    }
+fn take<T: DeserializeOwned>(fields: &mut Map<String, Value>, name: &'static str) -> serde_json::Result<T> {
+    let value = fields.remove(name).ok_or_else(|| serde_json::Error::missing_field(name))?;
+    serde_json::from_value(value).map_err(|e| serde_json::Error::custom(format!("`{name}`: {e}")))
+}
+
+/// An optional value whose key must be there all the same: `null`, not absent.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 impl fmt::Display for Target {
@@ -232,11 +252,31 @@ mod tests {
             Event::Munmap { base: 1, size: 2 },
             Event::Log { level: "INFO".into(), target: "t".into(), message: "m".into() },
         ] {
-            assert_eq!(Event::from_json(&event.to_json(1, "now")).unwrap(), event);
+            assert_eq!(Event::from_json(&event.to_json(1, "now")).unwrap(), (event, 1));
         }
-        assert!(Event::from_json(r#"{"kind":"NEW"}"#).is_err());
-        assert_eq!(Event::read_pid(&Event::Exit { code: 0 }.to_json(7, "now")), Some(7));
         let c = Completion { completed: 1, requested: 2 };
         assert_eq!(Completion::parse(&c.to_string()), Some(c));
+    }
+
+    #[test]
+    fn rejects_what_the_format_does_not_define() {
+        let target = Target::Module { module: "a.dll".into(), offset: 4 };
+        let call = Event::Call { target: target.clone(), dest: Some(target), ip: 0 }.to_json(1, "now");
+        let error = |from: &str, to: &str| {
+            assert!(call.contains(from), "{from}");
+            Event::from_json(&call.replacen(from, to, 1)).unwrap_err().to_string()
+        };
+        assert_eq!(error(r#""pid""#, r#""new":1,"pid""#), "unknown field `new` in CALL");
+        assert_eq!(error(r#""offset""#, r#""new":1,"offset""#), "unknown field `new` in CALL");
+        // Internal to the tracer.
+        assert_eq!(error(r#""pid""#, r#""ip":1,"pid""#), "unknown field `ip` in CALL");
+        assert_eq!(error(r#""CALL""#, r#""NEW""#), "unknown event kind `NEW`");
+        assert_eq!(error(r#","pid":1"#, ""), "missing field `pid` in CALL");
+        assert_eq!(error(r#""timestamp":"now","#, ""), "missing field `timestamp` in CALL");
+        assert_eq!(error(r#""dest""#, r#""target""#), "missing field `dest` in CALL");
+        assert!(error(r#""pid":1"#, r#""pid":"1""#).contains("`pid`: invalid type"));
+        // A line that was cut off can be told from one that is wrong.
+        assert!(Event::from_json(&call[..20]).unwrap_err().is_eof());
+        assert!(!Event::from_json(&call.replace("pid", "new")).unwrap_err().is_eof());
     }
 }
