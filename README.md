@@ -128,6 +128,38 @@ kind that it does not know, at any level, and a missing field are errors (exit c
 2) that name the file, the line and the field, for example if a newer version wrote
 the trace. Nothing is dropped silently.
 
+### What happened?
+
+`--status FILE` keeps a small JSON file that answers this without the event stream:
+
+```json
+{"outcome":"TIMEOUT_ABORT","message":"--duration expired with 1 of 2 ranges completed","tracer_pid":4711,
+ "requested":2,"completed":1,
+ "ranges":[{"start":"a.exe!_f","end":"a.exe!_g","state":"COMPLETED"},{"start":"0x401000","end":null,"state":"INCOMPLETE"}],
+ "target":{"pid":4720,"state":"KILLED","exit_code":null,"signal":null}}
+```
+
+It exists as soon as the arguments are parsed, and every change replaces it
+atomically, so it can be read at any time. While the recording is running,
+`outcome` is null; if it still is after the process `tracer_pid` is gone,
+simpletrace itself was killed. If the command line cannot be parsed at all (exit code
+2), a file of an earlier run stays.
+
+* All requested ranges ran from START to END if `completed` equals `requested`,
+  whatever the outcome.
+* `outcome`: `SUCCESS`, `INCOMPLETE` (the target exited before all ranges were
+  completed), `BP_NEVER_FIRED` (no START was reached), `TIMEOUT_ABORT`,
+  `TARGET_KILLED` (by a signal), `SIGNAL_LOOP`, `INTERRUPTED` (simpletrace got a
+  signal), `EXEC_FAILED`, `PTRACE_DENIED`, `INVALID_ARGUMENTS`, `INTERNAL`.
+* State of a range: `WAITING` (START not reached), `TRACING`, `COMPLETED`,
+  `INCOMPLETE` (END not reached).
+* State of the target: `NOT_FOUND`, `RUNNING`, `EXITED` (with `exit_code`),
+  `SIGNALED` (with `signal`), `KILLED` (by simpletrace).
+
+The same object is the `status` of the `OUTCOME` event that ends every orderly ndjson
+recording, whatever the log level; `simpletrace-diff` needs that event. In text mode,
+the log ends with `SIMPLETRACE_OUTCOME=`.
+
 Where the API description left room:
 
 * `EXIT.code` is the raw `waitpid` status word.
@@ -141,15 +173,13 @@ Where the API description left room:
 * `CALL`, `CALL_IND` and `RET` are reported once the instruction was executed.
 * SIGTSTP, SIGTTIN and SIGTTOU are swallowed, without `STOPPED`, unless the
   target has a handler for them. SIGSTOP always is.
-* The `LOG` line `SIMPLETRACE_RANGES=completed/requested` ends every orderly
-  recording, whatever the log level. `simpletrace-diff` needs it.
 * `detached` is true for processes that are not followed: all those created once
   the target is known. wineserver has to be able to ptrace them.
 * `PHASE` numbers keep increasing over all ranges: 2n+1 starts range n, 2n+2 ends it.
 * `LOG.pid` is 0 before the target is launched.
 
 Exit codes: 0 if the target exited by itself and all ranges were completed; 1 on
-failure or if a range is incomplete (`INCOMPLETE`), with the reason in a `WINETRACE_OUTCOME=` log line; 2 for
+failure or if a range is incomplete, with the reason in the outcome (see above); 2 for
 bad arguments; 127 if the command cannot be executed. On timeout (`--duration`),
 SIGINT, SIGTERM, SIGHUP and SIGQUIT the target is killed, also if simpletrace
 itself gets killed.

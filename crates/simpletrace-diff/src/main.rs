@@ -14,7 +14,8 @@ use clap::Parser;
 use object::read::pe::{ImageOptionalHeader, PeFile32};
 use object::{Object, ObjectSection};
 use simpletrace_common::anchor::parse_hex;
-use simpletrace_common::{Completion, Event, Mode, Target, LOG_TARGET};
+use simpletrace_common::status::Status;
+use simpletrace_common::{Event, Mode, Target};
 
 use crate::ignore::{Filter, Function};
 
@@ -135,7 +136,7 @@ struct Range {
 struct Trace {
     ranges: Vec<Range>,
     /// None if the recording was cut short.
-    completion: Option<Completion>,
+    status: Option<Status>,
     /// waitpid status of the traced process.
     exit: Option<i32>,
     /// For each `--ignore-call`: calls and dropped events.
@@ -274,7 +275,7 @@ fn load(path: &Path, args: &Args, functions: &[Function]) -> Result<Trace> {
 
 fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
     let mut filter = Filter::new(functions);
-    let (mut completion, mut traced, mut exit) = (None, None, None);
+    let (mut status, mut traced, mut exit) = (None, None, None);
     let mut ranges: Vec<Range> = Vec::new();
     let mut modules: BTreeMap<u64, (u64, String)> = BTreeMap::new();
     let count = text.lines().count();
@@ -329,13 +330,12 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
                 }
                 continue;
             }
-            Event::Log { target, message, .. } => {
-                if target == LOG_TARGET {
-                    completion = Completion::parse(&message).or(completion);
-                }
+            Event::Outcome { status: s } => {
+                status = Some(s);
                 continue;
             }
-            Event::Exec { .. }
+            Event::Log { .. }
+            | Event::Exec { .. }
             | Event::Fork { .. }
             | Event::Vfork { .. }
             | Event::Clone { .. }
@@ -356,7 +356,7 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
     if let Some(range) = ranges.last_mut() {
         range.unfinished = filter.finish();
     }
-    Ok(Trace { ranges, completion, exit, ignored: filter.counts })
+    Ok(Trace { ranges, status, exit, ignored: filter.counts })
 }
 
 /// Print the first divergence of a range; returns whether there is one.
@@ -427,10 +427,12 @@ fn compare_traces(left: &Trace, right: &Trace, matcher: &Matcher, context: usize
         report(format!("different number of ranges: {} vs {}", left.ranges.len(), right.ranges.len()));
     }
     for (side, trace) in [("left", left), ("right", right)] {
-        match trace.completion {
-            None => report(format!("{side} is incomplete: the recording was cut short")),
-            Some(c) if !c.is_full() => {
-                report(format!("{side} is incomplete: only {} of {} ranges completed", c.completed, c.requested));
+        match &trace.status {
+            None => report(format!(
+                "{side} is incomplete: no OUTCOME, so the recording was cut short (or is of an older version)"
+            )),
+            Some(s) if !s.is_complete() => {
+                report(format!("{side} is incomplete: only {} of {} ranges completed", s.completed, s.requested));
             }
             Some(_) => {}
         }
@@ -485,14 +487,16 @@ mod tests {
         .replace("}\n", ",\"timestamp\":\"\",\"pid\":1}\n");
         if end {
             s += "{\"kind\":\"PHASE\",\"phase_number\":2,\"mode\":\"CONT\",\"anchor\":0,\"stop_addr\":2,\"steps\":9,\"timestamp\":\"\",\"pid\":1}\n";
-            s += &completion(1, 1);
+            s += &outcome(1, 1);
         }
         s
     }
 
-    fn completion(completed: usize, requested: usize) -> String {
-        let message = Completion { completed, requested }.to_string();
-        Event::Log { level: "INFO".into(), target: LOG_TARGET.into(), message }.to_json(1, "") + "\n"
+    /// The last line, with the first `completed` of `requested` ranges completed.
+    fn outcome(completed: usize, requested: usize) -> String {
+        let mut status = Status::new(vec![(None, None); requested]);
+        status.completed = completed;
+        Event::Outcome { status }.to_json(1, "") + "\n"
     }
 
     fn diverges(a: &str, b: &str, extra: &[&str]) -> bool {
@@ -519,9 +523,9 @@ mod tests {
     fn incomplete_traces_are_never_equivalent() {
         let good = trace("a.exe", 0x40_0000, 16, 1, true);
         assert!(!diverges(&good, &good, &[]));
-        let missing = good.replace("=1/1", "=1/2");
+        let missing = good.replace(&outcome(1, 1), &outcome(1, 2));
         assert!(diverges(&missing, &missing, &[]), "second range never started");
-        let cut = good.replace(&completion(1, 1), "");
+        let cut = good.replace(&outcome(1, 1), "");
         assert!(diverges(&cut, &cut, &[]), "recording cut short");
         let unresolved = good.replace(r#""stop_addr":2,"steps":0"#, r#""stop_addr":18446744073709551615,"steps":0"#);
         assert!(!diverges(&unresolved, &unresolved, &[]), "END resolved and reached");
@@ -535,7 +539,7 @@ mod tests {
     #[test]
     fn endless_ranges_compare_the_exit_status() {
         let base = trace("a.exe", 0x40_0000, 16, 1, false).replace(r#""stop_addr":2"#, r#""stop_addr":0"#);
-        let ended = |pid: i32, code| format!("{base}{}\n{}", Event::Exit { code }.to_json(pid, ""), completion(1, 1));
+        let ended = |pid: i32, code| format!("{base}{}\n{}", Event::Exit { code }.to_json(pid, ""), outcome(1, 1));
         assert!(!diverges(&ended(1, 0), &ended(1, 0), &[]));
         assert!(diverges(&ended(1, 0), &ended(1, 256), &[]));
         assert!(!diverges(&ended(2, 0), &ended(2, 256), &[]), "another process");

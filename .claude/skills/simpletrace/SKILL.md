@@ -65,22 +65,24 @@ second. For long programs use several short ranges, not one big one.
 ## Is the recording usable?
 
 Exit code 0 means that the program exited by itself and that every range ran from
-START to END. With exit code 1, look at the outcome. A recording is usable for a
-comparison if `SIMPLETRACE_RANGES=completed/requested` has two equal numbers:
+START to END. Otherwise, record with `--status a.json` and read that file, not the
+event stream. It is valid at any time, also while the recording is running (then
+`outcome` is null). A recording is usable for a comparison if all ranges were completed:
 
 ```sh
-jq -r 'select(.kind == "LOG" and (.message | test("^(SIMPLETRACE_RANGES|WINETRACE_OUTCOME)="))) | .message' a.trace
-jq -c 'select(.kind == "PHASE")' a.trace    # range n (from 0) starts with phase 2n+1 and ends with 2n+2
+jq -e '.outcome != null and .completed == .requested' a.json
+jq '{outcome, message, ranges, target}' a.json    # which range is missing, and how the program ended
 ```
 
 | Outcome (exit code 1) | Meaning, and what to check |
 |---|---|
-| `INCOMPLETE` | a START or END was not reached; the `PHASE` events show which |
+| `INCOMPLETE` | a START or END was not reached; `ranges` shows which |
 | `BP_NEVER_FIRED` | START was never executed: wrong address, relocated module (use `module!0x...`), or the program did not take that path |
 | `TIMEOUT_ABORT` | `--duration` ran out. Fine if all ranges were completed, e.g. for a game that never exits; otherwise raise it, or shorten the range |
 | `SIGNAL_LOOP` | the program faulted 10,000 times at the same place, because its handler returns without fixing the cause. A real hang of the program, or a side effect of its environment; `--max-repeated-faults` changes the limit |
 | `TARGET_KILLED` | the program died of a signal |
-| `INTERNAL: no symbol ...` | misspelt or stripped symbol in a library: use an offset |
+| `INTERRUPTED` | simpletrace got SIGTERM, SIGINT, ... |
+| `INTERNAL` with `no symbol ...` | misspelt or stripped symbol in a library: use an offset |
 
 Exit code 2 means bad arguments or an unknown symbol in the binary itself, 127
 that the command could not be executed.

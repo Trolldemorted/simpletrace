@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use libc::{pid_t, user_regs_struct};
 use simpletrace_common::anchor::symbol_offset;
+use simpletrace_common::status::{RangeState, TargetState};
 use simpletrace_common::{Event, Mode, UNRESOLVED};
 
 use crate::cli::{Anchor, TraceRange};
@@ -28,6 +29,7 @@ use crate::detect::{self, Match};
 use crate::modules::ModuleMap;
 use crate::output;
 use crate::ptrace::{self, Resume};
+use crate::status::Report;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -56,8 +58,9 @@ struct Fault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Success,
+/// Why the event loop ended.
+pub enum Stop {
+    TargetExited,
     BpNeverFired,
     Timeout,
     TargetKilled,
@@ -103,7 +106,8 @@ pub fn install_signal_handlers() -> io::Result<()> {
     Ok(())
 }
 
-pub struct Tracer {
+pub struct Tracer<'a> {
+    report: &'a mut Report,
     ranges: Vec<TraceRange>,
     /// Basename identifying the target; None if the launched process is it.
     probe: Option<String>,
@@ -157,9 +161,16 @@ pub struct Tracer {
     fired: bool,
 }
 
-impl Tracer {
-    pub fn new(ranges: Vec<TraceRange>, probe: Option<String>, launcher: pid_t, max_repeated_faults: u64) -> Self {
+impl<'a> Tracer<'a> {
+    pub fn new(
+        ranges: Vec<TraceRange>,
+        probe: Option<String>,
+        launcher: pid_t,
+        max_repeated_faults: u64,
+        report: &'a mut Report,
+    ) -> Self {
         Self {
+            report,
             ranges,
             probe,
             launcher,
@@ -192,28 +203,16 @@ impl Tracer {
         }
     }
 
-    /// Whether any anchor was reached.
-    pub fn fired(&self) -> bool {
-        self.fired
-    }
-
-    /// Number of completed ranges. A range without END completes with its
-    /// thread or the whole target.
-    pub fn completed(&self, target_ended: bool) -> usize {
-        let endless = self.state == State::Tracing && self.ranges[self.current].end.is_none();
-        self.current + usize::from(endless && (target_ended || self.stepped.is_none()))
-    }
-
-    pub fn run(&mut self, duration: Option<Duration>) -> Result<Outcome> {
+    pub fn run(&mut self, duration: Option<Duration>) -> Result<Stop> {
         let result = self.event_loop(duration.map(|d| Instant::now() + d));
-        if !matches!(result, Ok(Outcome::ExecFailed | Outcome::PtraceDenied)) {
-            let exited = matches!(result, Ok(Outcome::Success | Outcome::BpNeverFired | Outcome::TargetKilled));
+        if !matches!(result, Ok(Stop::ExecFailed | Stop::PtraceDenied)) {
+            let exited = matches!(result, Ok(Stop::TargetExited | Stop::BpNeverFired | Stop::TargetKilled));
             self.shutdown(!exited);
         }
         result
     }
 
-    fn event_loop(&mut self, deadline: Option<Instant>) -> Result<Outcome> {
+    fn event_loop(&mut self, deadline: Option<Instant>) -> Result<Stop> {
         // The tracee stops with a plain SIGTRAP once its first exec succeeded.
         let mut status = 0;
         while unsafe { libc::waitpid(self.launcher, &mut status, libc::__WALL) } < 0 {
@@ -224,7 +223,7 @@ impl Tracer {
         }
         if !libc::WIFSTOPPED(status) {
             let denied = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 126;
-            return Ok(if denied { Outcome::PtraceDenied } else { Outcome::ExecFailed });
+            return Ok(if denied { Stop::PtraceDenied } else { Stop::ExecFailed });
         }
         ptrace::set_options(self.launcher).context("PTRACE_SETOPTIONS failed")?;
         self.on_exec(self.launcher)?;
@@ -240,13 +239,13 @@ impl Tracer {
 
         loop {
             if INTERRUPTED.load(Ordering::Relaxed) {
-                return Ok(Outcome::Interrupted);
+                return Ok(Stop::Interrupted);
             }
             if let Some(Fault { signal, rip, .. }) = self.signal_loop {
-                return Ok(Outcome::SignalLoop { signal, rip });
+                return Ok(Stop::SignalLoop { signal, rip });
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(Outcome::Timeout);
+                return Ok(Stop::Timeout);
             }
             if self.held_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
                 log::warn!("threads {:?} do not stop; they may miss START", self.interrupted);
@@ -260,7 +259,7 @@ impl Tracer {
                     Some(libc::EINTR) => continue,
                     Some(libc::ECHILD) => {
                         log::error!("all processes exited and none was recognised as the target");
-                        return Ok(Outcome::BpNeverFired);
+                        return Ok(Stop::BpNeverFired);
                     }
                     _ => return Err(e).context("waitpid failed"),
                 }
@@ -268,10 +267,11 @@ impl Tracer {
             if !libc::WIFSTOPPED(status) {
                 output::emit(pid, &Event::Exit { code: status })?;
                 if self.target == Some(pid) {
+                    self.on_target_exit(status);
                     return Ok(match (libc::WIFEXITED(status), self.fired) {
-                        (false, _) => Outcome::TargetKilled,
-                        (true, false) => Outcome::BpNeverFired,
-                        (true, true) => Outcome::Success,
+                        (false, _) => Stop::TargetKilled,
+                        (true, false) => Stop::BpNeverFired,
+                        (true, true) => Stop::TargetExited,
                     });
                 }
                 self.on_thread_exit(pid)?;
@@ -390,6 +390,21 @@ impl Tracer {
         }
     }
 
+    fn on_target_exit(&mut self, status: i32) {
+        if self.stepped.is_some() && self.ranges[self.current].end.is_none() {
+            self.report.set_range(self.current, RangeState::Completed);
+        }
+        self.report.update(|report| {
+            if libc::WIFEXITED(status) {
+                report.target.state = TargetState::Exited;
+                report.target.exit_code = Some(libc::WEXITSTATUS(status));
+            } else {
+                report.target.state = TargetState::Signaled;
+                report.target.signal = Some(signal_name(libc::WTERMSIG(status)));
+            }
+        });
+    }
+
     fn on_thread_exit(&mut self, pid: pid_t) -> Result<()> {
         self.threads.remove(&pid);
         self.faults.remove(&pid);
@@ -400,6 +415,8 @@ impl Tracer {
         if self.stepped == Some(pid) {
             self.stepped = None;
             self.pending = None;
+            let endless = self.ranges[self.current].end.is_none();
+            self.report.set_range(self.current, if endless { RangeState::Completed } else { RangeState::Incomplete });
             if self.ranges[self.current].end.is_some() || self.current + 1 < self.ranges.len() {
                 log::warn!("[{pid}] exited inside of range {}; no further range is recorded", self.current);
             }
@@ -571,6 +588,9 @@ impl Tracer {
         self.target = Some(pid);
         self.threads = BTreeMap::from([(pid, None)]);
         self.is_final = found == Match::Program;
+        self.report.update(|status| {
+            (status.target.pid, status.target.state) = (Some(pid), TargetState::Running);
+        });
         if self.is_final {
             ptrace::kill_on_exit(pid)?;
         }
@@ -624,6 +644,7 @@ impl Tracer {
 
         self.state = State::Tracing;
         self.stepped = Some(pid);
+        self.report.set_range(self.current, RangeState::Tracing);
         self.steps = 0;
         self.phase += 1;
         self.end = self.resolve_end()?;
@@ -685,6 +706,7 @@ impl Tracer {
         if self.end == Some(regs.rip) {
             self.phase += 1;
             self.emit_phase(pid, Mode::Cont, 0, regs.rip)?;
+            self.report.set_range(self.current, RangeState::Completed);
             self.current += 1;
             self.stepped = None;
             self.state = if self.current < self.ranges.len() { State::Waiting } else { State::Done };

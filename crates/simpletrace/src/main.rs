@@ -8,6 +8,7 @@ mod detect;
 mod modules;
 mod output;
 mod ptrace;
+mod status;
 mod tracer;
 
 use std::ffi::CString;
@@ -19,11 +20,12 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use libc::pid_t;
 use simpletrace_common::anchor::symbol_offset;
-use simpletrace_common::Completion;
+use simpletrace_common::status::Outcome;
 
 use crate::binary::Kind;
 use crate::cli::{Anchor, Args, Format};
-use crate::tracer::{Outcome, Tracer};
+use crate::status::Report;
+use crate::tracer::{Stop, Tracer};
 
 /// What to execute, and how to recognise the target below it.
 struct Launch {
@@ -35,20 +37,33 @@ struct Launch {
 fn main() -> ExitCode {
     let mut args = Args::parse();
     init_logging(args.format);
-    let launch = match prepare(&mut args) {
-        Ok(launch) => launch,
+    let mut report = match Report::new(args.status.take(), &args.trace) {
+        Ok(report) => report,
         Err(e) => {
             eprintln!("simpletrace: {e:#}");
             return ExitCode::from(2);
         }
     };
-    match run(args, launch) {
-        Ok(code) => code,
+    let launch = match prepare(&mut args) {
+        Ok(launch) => launch,
         Err(e) => {
-            log::error!("WINETRACE_OUTCOME=INTERNAL: {e:#}");
-            eprintln!("simpletrace: error: {e:#}");
-            ExitCode::from(1)
+            eprintln!("simpletrace: {e:#}");
+            report.finish(Outcome::InvalidArguments, Some(format!("{e:#}")));
+            return ExitCode::from(2);
         }
+    };
+    let ndjson = args.format == Format::Ndjson;
+    let (outcome, message) = run(args, launch, &mut report).unwrap_or_else(|e| (Outcome::Internal, format!("{e:#}")));
+    // In text mode, the log goes to stderr anyway. The child has already printed the last two.
+    if ndjson && !matches!(outcome, Outcome::Success | Outcome::ExecFailed | Outcome::PtraceDenied) {
+        eprintln!("simpletrace: {message}");
+    }
+    report.finish(outcome, (outcome != Outcome::Success).then_some(message));
+    let emitted = output::emit_outcome(report.status());
+    match outcome {
+        Outcome::Success if emitted.is_ok() => ExitCode::SUCCESS,
+        Outcome::ExecFailed => ExitCode::from(127),
+        _ => ExitCode::from(1),
     }
 }
 
@@ -102,49 +117,35 @@ fn prepare(args: &mut Args) -> Result<Launch> {
     Ok(Launch { command: arguments, probe: Some(name) })
 }
 
-fn run(args: Args, launch: Launch) -> Result<ExitCode> {
+/// Returns the outcome and its description.
+fn run(args: Args, launch: Launch, report: &mut Report) -> Result<(Outcome, String)> {
     tracer::install_signal_handlers().context("cannot install signal handlers")?;
     let pid = spawn(&launch.command, args.format == Format::Ndjson)?;
     output::set_log_pid(pid);
     log::info!("[{pid}] launched {:?}", launch.command);
 
     let duration = (args.duration > 0).then(|| Duration::from_secs(args.duration));
-    let requested = args.trace.len();
-    let mut tracer = Tracer::new(args.trace, launch.probe, pid, args.max_repeated_faults);
-    let outcome = tracer.run(duration)?;
-    let fired = tracer.fired();
-    let target_ended = matches!(outcome, Outcome::Success | Outcome::TargetKilled);
-    let completion = Completion { completed: tracer.completed(target_ended), requested };
-    if !matches!(outcome, Outcome::ExecFailed | Outcome::PtraceDenied) {
-        output::log_completion(completion);
-    }
-    let message = match outcome {
-        Outcome::Success if !completion.is_full() => {
-            format!("INCOMPLETE: target exited after completing {} of {requested} ranges", completion.completed)
-        }
-        Outcome::Success => {
-            log::info!("WINETRACE_OUTCOME=SUCCESS");
-            return Ok(ExitCode::SUCCESS);
-        }
-        // The child has already printed the reason.
-        Outcome::ExecFailed => return Ok(ExitCode::from(127)),
-        Outcome::PtraceDenied => return Ok(ExitCode::from(1)),
-        Outcome::BpNeverFired => "BP_NEVER_FIRED: target exited without reaching the anchor".to_string(),
-        Outcome::Timeout => format!("TIMEOUT_ABORT: duration expired, trace is cut short (bp_fired={fired})"),
-        Outcome::TargetKilled => format!("TARGET_KILLED: target was killed by a signal (bp_fired={fired})"),
-        Outcome::SignalLoop { signal, rip } => format!(
-            "SIGNAL_LOOP: target killed after raising {} at 0x{rip:x} {} times in a row; \
-             see --max-repeated-faults (bp_fired={fired})",
-            tracer::signal_name(signal),
-            args.max_repeated_faults
+    let stop = Tracer::new(args.trace, launch.probe, pid, args.max_repeated_faults, report).run(duration)?;
+    let status = report.status();
+    let counts = format!("{} of {} ranges completed", status.completed, status.requested);
+    Ok(match stop {
+        Stop::TargetExited if status.is_complete() => (Outcome::Success, String::new()),
+        Stop::TargetExited => (Outcome::Incomplete, format!("target exited with {counts}")),
+        Stop::BpNeverFired => (Outcome::BpNeverFired, "target exited without reaching the first START".into()),
+        Stop::Timeout => (Outcome::TimeoutAbort, format!("--duration expired with {counts}")),
+        Stop::TargetKilled => (Outcome::TargetKilled, format!("target was killed by a signal with {counts}")),
+        Stop::SignalLoop { signal, rip } => (
+            Outcome::SignalLoop,
+            format!(
+                "target killed after raising {} at 0x{rip:x} {} times in a row; see --max-repeated-faults",
+                tracer::signal_name(signal),
+                args.max_repeated_faults
+            ),
         ),
-        Outcome::Interrupted => format!("INTERNAL: interrupted by a signal (bp_fired={fired})"),
-    };
-    log::error!("WINETRACE_OUTCOME={message}");
-    if args.format == Format::Ndjson {
-        eprintln!("simpletrace: {message}");
-    }
-    Ok(ExitCode::from(1))
+        Stop::Interrupted => (Outcome::Interrupted, format!("interrupted by a signal with {counts}")),
+        Stop::ExecFailed => (Outcome::ExecFailed, format!("cannot execute {:?}", launch.command[0])),
+        Stop::PtraceDenied => (Outcome::PtraceDenied, "ptrace is not permitted here".into()),
+    })
 }
 
 /// Fork and exec `command` as a tracee.

@@ -35,7 +35,13 @@ check() {
 trace() { # NAME EXPECTED_EXIT_CODE ARGS...
     local name=$1 want=$2
     shift 2
-    check "$name" "$want" "$BIN/simpletrace" --format ndjson --duration "${duration:-100}" "$@"
+    check "$name" "$want" "$BIN/simpletrace" --format ndjson --duration "${duration:-100}" --status "$name.status" "$@"
+    # The file and the last event say the same.
+    [ "$want" != 0 ] && [ "$want" != 1 ] || tail -n 1 "$name.out" | grep -qF "\"status\":$(cat "$name.status")" ||
+        { echo "FAIL  $name: --status differs from OUTCOME"; failed=1; }
+}
+status() { # NAME PATTERN: the --status file of test NAME contains PATTERN
+    grep -q -- "$2" "$1.status" && echo "ok    $1: $2" || { echo "FAIL  $1: no $2 in $(cat "$1.status")"; failed=1; }
 }
 compare() { check "$1" "$2" "$BIN/simpletrace-diff" "${@:3}"; }
 expect() { # NAME PATTERN: the output of test NAME contains PATTERN
@@ -123,7 +129,7 @@ native() {
     for i in 1 2; do
         trace "unloaded-end-$i" 1 --trace 'prog!traced:nosuch.so!0x10' ./prog
         trace "missing-range-$i" 1 --trace 'prog!traced:prog!leaf' --trace 0x1:0x2 ./prog
-        expect "missing-range-$i" OUTCOME=INCOMPLETE
+        expect "missing-range-$i" '"outcome":"INCOMPLETE"'
         trace "endless-$i" 0 --trace 'prog!traced' ./prog
     done
     compare unloaded-end 1 unloaded-end-1.out unloaded-end-2.out
@@ -137,13 +143,47 @@ native() {
     # Faults forever, inside and before the range.
     gcc -O1 -o faults "$fixtures/fault-loop.c"
     trace fault-loop 1 --trace 'faults!fault' ./faults
-    expect fault-loop OUTCOME=SIGNAL_LOOP
+    expect fault-loop '"outcome":"SIGNAL_LOOP"'
     trace fault-loop-outside 1 --trace 0x1 ./faults
-    expect fault-loop-outside OUTCOME=SIGNAL_LOOP
+    expect fault-loop-outside '"outcome":"SIGNAL_LOOP"'
     trace fault-limit 1 --max-repeated-faults 100 --trace 'faults!fault' ./faults
     trace fault-finite 0 --trace 'faults!fault' ./faults -- finite
     duration=3 trace fault-unlimited 1 --max-repeated-faults 0 --trace 'faults!fault' ./faults
-    expect fault-unlimited OUTCOME=TIMEOUT_ABORT
+    expect fault-unlimited '"outcome":"TIMEOUT_ABORT"'
+
+    # The --status file, at the end and during the recording.
+    status missing-range-1 '"ranges":\[{"start":"prog!traced","end":"prog!leaf","state":"COMPLETED"},{"start":"0x1","end":"0x2","state":"WAITING"}\]'
+    status endless-1 '"outcome":"SUCCESS","message":null'
+    status endless-1 '"state":"EXITED","exit_code":0,"signal":null'
+    status unloaded-end-1 '"state":"INCOMPLETE"}\]'
+    status fault-loop '"state":"KILLED"'
+    trace never 1 --trace 0x1 ./prog
+    status never '"outcome":"BP_NEVER_FIRED"'
+    printf '#include <stdlib.h>\nint main(void) { abort(); }\n' >aborts.c
+    gcc -o aborts aborts.c
+    trace killed 1 --trace 'aborts!main' ./aborts
+    status killed '"outcome":"TARGET_KILLED".*"state":"SIGNALED","exit_code":null,"signal":"SIGABRT"'
+    trace no-symbol 2 --trace 'prog!nosuch' ./prog
+    status no-symbol '"outcome":"INVALID_ARGUMENTS"'
+    check status-unwritable 2 "$BIN/simpletrace" --status nosuch/dir --trace 'prog!main' ./prog
+    check text 1 "$BIN/simpletrace" --trace 0x1 ./prog
+    [ "$(grep -c 'BP_NEVER_FIRED\|without reaching' text.err)" = 1 ] || { echo "FAIL  text: $(cat text.err)"; failed=1; }
+    local signal tracer
+    for signal in TERM KILL; do
+        echo stale >"live-$signal.status"
+        "$BIN/simpletrace" --format ndjson --status "live-$signal.status" --trace 'sleeper!main:sleeper!after' ./sleeper >"live-$signal.out" 2>/dev/null &
+        tracer=$!
+        for _ in $(seq 100); do
+            grep -q COMPLETED "live-$signal.status" && break
+            sleep 0.1
+        done
+        status "live-$signal" "\"outcome\":null.*\"tracer_pid\":$tracer,.*COMPLETED.*\"state\":\"RUNNING\""
+        kill "-$signal" "$tracer"
+        wait "$tracer"
+    done
+    status live-TERM '"outcome":"INTERRUPTED".*COMPLETED.*"state":"KILLED"'
+    status live-KILL '"outcome":null'
+    [ -z "$(ls ./*.tmp 2>/dev/null)" ] || { echo "FAIL  status: temporary files left"; failed=1; }
 
     # A trace with anything that the format does not define is not compared.
     unknown() { # NAME SED_SCRIPT MESSAGE
@@ -164,7 +204,7 @@ native() {
     # Stopping the target after all ranges are complete is fine.
     for i in 1 2; do
         duration=2 trace "stopped-late-$i" 1 --trace "sleeper!main:sleeper!after" ./sleeper
-        expect "stopped-late-$i" 'SIMPLETRACE_RANGES=1/1'
+        expect "stopped-late-$i" '"requested":1,"completed":1,'
     done
     compare stopped-late 0 stopped-late-1.out stopped-late-2.out
 
@@ -243,7 +283,7 @@ wine_tests() {
 
     $cc -O1 -o faults.exe "$fixtures/fault-loop.c"
     trace fault-loop 1 faults.exe --trace 'faults.exe!_main:faults.exe!_fault' -- wine ./faults.exe
-    expect fault-loop OUTCOME=SIGNAL_LOOP
+    expect fault-loop '"outcome":"SIGNAL_LOOP"'
     trace fault-finite 0 faults.exe --trace 'faults.exe!_main:faults.exe!_fault' -- wine ./faults.exe finite
 
     # Started by another Windows program, and spelt differently.

@@ -4,7 +4,8 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::SystemTime;
 
-use simpletrace_common::{Completion, Event, Mode, LOG_TARGET};
+use simpletrace_common::status::Status;
+use simpletrace_common::{Event, Mode};
 
 /// The upstream text row; events without one go to the log instead.
 fn to_text(event: &Event) -> Option<String> {
@@ -55,10 +56,18 @@ pub fn emit(pid: i32, event: &Event) -> io::Result<()> {
     }
 }
 
-/// Log regardless of the log level: `simpletrace-diff` relies on it.
-pub fn log_completion(completion: Completion) {
-    let args = format_args!("{completion}");
-    log::Log::log(&Logger, &log::Record::builder().level(log::Level::Info).target(LOG_TARGET).args(args).build());
+/// The last line, whatever the log level.
+pub fn emit_outcome(status: &Status) -> io::Result<()> {
+    if NDJSON.load(Ordering::Relaxed) {
+        return emit(LOG_PID.load(Ordering::Relaxed), &Event::Outcome { status: status.clone() });
+    }
+    let outcome = serde_json::to_value(status.outcome).unwrap_or_default();
+    let outcome = outcome.as_str().unwrap_or_default();
+    match &status.message {
+        None => log::info!("SIMPLETRACE_OUTCOME={outcome}"),
+        Some(message) => log::error!("SIMPLETRACE_OUTCOME={outcome}: {message}"),
+    }
+    Ok(())
 }
 
 struct Logger;

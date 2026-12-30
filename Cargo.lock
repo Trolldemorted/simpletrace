@@ -306,6 +306,7 @@ dependencies = [
  "libc",
  "log",
  "object",
+ "serde_json",
  "simpletrace-common",
 ]
 

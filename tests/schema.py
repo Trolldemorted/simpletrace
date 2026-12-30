@@ -107,8 +107,37 @@ class Log(Event):
     message: str
 
 
+class RangeStatus(Strict):
+    start: Optional[str]
+    end: Optional[str]
+    state: Literal["WAITING", "TRACING", "COMPLETED", "INCOMPLETE"]
+
+
+class TargetStatus(Strict):
+    pid: Optional[int]
+    state: Literal["NOT_FOUND", "RUNNING", "EXITED", "SIGNALED", "KILLED"]
+    exit_code: Optional[int]
+    signal: Optional[str]
+
+
+class Status(Strict):
+    outcome: Literal["SUCCESS", "INCOMPLETE", "BP_NEVER_FIRED", "TIMEOUT_ABORT", "TARGET_KILLED", "SIGNAL_LOOP",
+                     "INTERRUPTED", "EXEC_FAILED", "PTRACE_DENIED", "INVALID_ARGUMENTS", "INTERNAL"]
+    message: Optional[str]
+    tracer_pid: int
+    requested: int
+    completed: int
+    ranges: list[RangeStatus]
+    target: TargetStatus
+
+
+class Outcome(Event):
+    kind: Literal["OUTCOME"]
+    status: Status
+
+
 ANY = TypeAdapter(Annotated[
-    Union[Exec, Child, Exit, Stopped, BpHit, Call, CallInd, Ret, Phase, Mmap, Munmap, Log],
+    Union[Exec, Child, Exit, Stopped, BpHit, Call, CallInd, Ret, Phase, Mmap, Munmap, Log, Outcome],
     Field(discriminator="kind"),
 ])
 

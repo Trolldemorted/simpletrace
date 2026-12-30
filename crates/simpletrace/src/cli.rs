@@ -41,6 +41,12 @@ pub struct Args {
     #[arg(long, value_name = "COUNT", default_value_t = 10_000)]
     pub max_repeated_faults: u64,
 
+    /// Keep a JSON file with the outcome, the state of every range and the fate of
+    /// the target. It is replaced atomically with every change, so it can be read
+    /// at any time; `outcome` is null while the recording is running.
+    #[arg(long, value_name = "FILE")]
+    pub status: Option<PathBuf>,
+
     /// Execute BINARY directly (default for ELF files).
     #[arg(long, conflicts_with = "wine")]
     pub direct: bool,

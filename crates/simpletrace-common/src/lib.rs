@@ -6,12 +6,15 @@
 //! breaks older ones.
 
 pub mod anchor;
+pub mod status;
 
 use std::fmt;
 
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+
+use crate::status::Status;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
@@ -113,41 +116,14 @@ pub enum Event {
         target: String,
         message: String,
     },
+    /// The last event of every orderly recording. A trace without it was cut short.
+    Outcome {
+        status: Status,
+    },
 }
 
 /// `stop_addr` of a range whose END has no address yet.
 pub const UNRESOLVED: u64 = u64::MAX;
-
-/// `target` of the LOG events that `Completion` is read from.
-pub const LOG_TARGET: &str = "simpletrace";
-
-/// How many of the requested ranges ran from START to END (or, without END, to
-/// the end of the target). The last LOG but one of every orderly recording: a
-/// trace without it was cut short.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Completion {
-    pub completed: usize,
-    pub requested: usize,
-}
-
-impl Completion {
-    const PREFIX: &str = "SIMPLETRACE_RANGES=";
-
-    pub fn parse(message: &str) -> Option<Self> {
-        let (completed, requested) = message.strip_prefix(Self::PREFIX)?.split_once('/')?;
-        Some(Self { completed: completed.parse().ok()?, requested: requested.parse().ok()? })
-    }
-
-    pub fn is_full(&self) -> bool {
-        self.completed == self.requested
-    }
-}
-
-impl fmt::Display for Completion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}/{}", Self::PREFIX, self.completed, self.requested)
-    }
-}
 
 #[derive(Serialize)]
 struct Line<'a> {
@@ -250,12 +226,11 @@ mod tests {
             Event::Phase { phase_number: 2, mode: Mode::Cont, anchor: 0, stop_addr: 1, steps: 9 },
             Event::Mmap { base: 1, size: 2, module: None, offset: 0 },
             Event::Munmap { base: 1, size: 2 },
+            Event::Outcome { status: Status::new(vec![(None, Some("a!0x1".into()))]) },
             Event::Log { level: "INFO".into(), target: "t".into(), message: "m".into() },
         ] {
             assert_eq!(Event::from_json(&event.to_json(1, "now")).unwrap(), (event, 1));
         }
-        let c = Completion { completed: 1, requested: 2 };
-        assert_eq!(Completion::parse(&c.to_string()), Some(c));
     }
 
     #[test]
