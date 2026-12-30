@@ -34,6 +34,12 @@ pub struct Args {
     #[arg(long, value_name = "SECS", default_value_t = 0)]
     pub duration: u64,
 
+    /// Kill the target once it has raised the same fault this many times in a row,
+    /// at the same instruction and address: its handler returns without having
+    /// fixed anything. 0 = never.
+    #[arg(long, value_name = "COUNT", default_value_t = 10_000)]
+    pub max_repeated_faults: u64,
+
     /// Execute BINARY directly (default for ELF files).
     #[arg(long, conflicts_with = "wine")]
     pub direct: bool,

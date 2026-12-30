@@ -78,6 +78,7 @@ jq -c 'select(.kind == "PHASE")' a.trace    # range n (from 0) starts with phase
 | `INCOMPLETE` | a START or END was not reached; the `PHASE` events show which |
 | `BP_NEVER_FIRED` | START was never executed: wrong address, relocated module (use `module!0x...`), or the program did not take that path |
 | `TIMEOUT_ABORT` | `--duration` ran out. Fine if all ranges were completed, e.g. for a game that never exits; otherwise raise it, or shorten the range |
+| `SIGNAL_LOOP` | the program faulted 10,000 times at the same place, because its handler returns without fixing the cause. A real hang of the program, or a side effect of its environment; `--max-repeated-faults` changes the limit |
 | `TARGET_KILLED` | the program died of a signal |
 | `INTERNAL: no symbol ...` | misspelt or stripped symbol in a library: use an offset |
 
@@ -92,8 +93,8 @@ JSON are decimal; the diff prints them in hex.
 | `simpletrace-diff` exits with | Meaning |
 |---|---|
 | 0 | equivalent |
-| 1 | divergence, or an incomplete recording on either side: START or END not reached, or cut short |
-| 2 | error, or a trace without events |
+| 1 | divergence, or an incomplete recording on either side: START or END not reached, or cut short; also if `--only`/`--ignore` leave nothing to compare |
+| 2 | error, or a trace in which no START was reached at all |
 
 ```sh
 # Two native runs. Turn off ASLR when recording (needed for JIT code, too); the

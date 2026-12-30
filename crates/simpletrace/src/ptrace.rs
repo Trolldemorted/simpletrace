@@ -71,12 +71,16 @@ pub fn regs(pid: pid_t) -> io::Result<libc::user_regs_struct> {
     }
 }
 
-pub fn si_code(pid: pid_t) -> io::Result<i32> {
+pub fn siginfo(pid: pid_t) -> io::Result<libc::siginfo_t> {
     unsafe {
         let mut si: libc::siginfo_t = zeroed();
         request(libc::PTRACE_GETSIGINFO, pid, 0, &mut si as *mut _ as usize)?;
-        Ok(si.si_code)
+        Ok(si)
     }
+}
+
+pub fn si_code(pid: pid_t) -> io::Result<i32> {
+    siginfo(pid).map(|si| si.si_code)
 }
 
 const SIGTRAP_BIT: u64 = 1 << (libc::SIGTRAP - 1);

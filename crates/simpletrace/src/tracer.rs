@@ -46,6 +46,15 @@ struct SyscallStep {
     entered: bool,
 }
 
+/// What makes two faults the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fault {
+    signal: i32,
+    rip: u64,
+    rsp: u64,
+    addr: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Success,
@@ -53,6 +62,7 @@ pub enum Outcome {
     Timeout,
     TargetKilled,
     Interrupted,
+    SignalLoop { signal: i32, rip: u64 },
     ExecFailed,
     PtraceDenied,
 }
@@ -110,6 +120,10 @@ pub struct Tracer {
     /// `interrupted`: they must not get to START before it is set everywhere.
     held: Vec<(pid_t, i32)>,
     held_since: Option<Instant>,
+    max_repeated_faults: u64,
+    /// The last fault of each thread and how often it came in a row.
+    faults: BTreeMap<pid_t, (Fault, u64)>,
+    signal_loop: Option<Fault>,
     /// The target is not a mere wrapper script, which its child would replace.
     is_final: bool,
     state: State,
@@ -144,7 +158,7 @@ pub struct Tracer {
 }
 
 impl Tracer {
-    pub fn new(ranges: Vec<TraceRange>, probe: Option<String>, launcher: pid_t) -> Self {
+    pub fn new(ranges: Vec<TraceRange>, probe: Option<String>, launcher: pid_t, max_repeated_faults: u64) -> Self {
         Self {
             ranges,
             probe,
@@ -155,6 +169,9 @@ impl Tracer {
             interrupted: BTreeSet::new(),
             held: Vec::new(),
             held_since: None,
+            max_repeated_faults,
+            faults: BTreeMap::new(),
+            signal_loop: None,
             is_final: false,
             state: State::Waiting,
             current: 0,
@@ -224,6 +241,9 @@ impl Tracer {
         loop {
             if INTERRUPTED.load(Ordering::Relaxed) {
                 return Ok(Outcome::Interrupted);
+            }
+            if let Some(Fault { signal, rip, .. }) = self.signal_loop {
+                return Ok(Outcome::SignalLoop { signal, rip });
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(Outcome::Timeout);
@@ -372,6 +392,7 @@ impl Tracer {
 
     fn on_thread_exit(&mut self, pid: pid_t) -> Result<()> {
         self.threads.remove(&pid);
+        self.faults.remove(&pid);
         self.held.retain(|(p, _)| *p != pid);
         if self.interrupted.remove(&pid) && self.interrupted.is_empty() {
             self.release_held()?;
@@ -430,7 +451,9 @@ impl Tracer {
     }
 
     fn deliver(&mut self, pid: pid_t, signal: i32) -> Result<i32> {
-        let rip = ptrace::regs(pid)?.rip;
+        let regs = ptrace::regs(pid)?;
+        let rip = regs.rip;
+        self.count_fault(pid, signal, &regs)?;
         if self.stepped == Some(pid) {
             if self.pending.as_ref().is_some_and(|(ip, _)| *ip != rip) {
                 self.flush(pid)?;
@@ -445,6 +468,30 @@ impl Tracer {
         }
         output::emit(pid, &Event::Stopped { signal: signal_name(signal), rip })?;
         Ok(signal)
+    }
+
+    /// Notice a target that faults forever, because its handler returns to the
+    /// faulting instruction without having fixed anything.
+    fn count_fault(&mut self, pid: pid_t, signal: i32, regs: &user_regs_struct) -> Result<()> {
+        const FAULTS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP];
+        if self.max_repeated_faults == 0 || !self.threads.contains_key(&pid) || !FAULTS.contains(&signal) {
+            return Ok(());
+        }
+        let info = ptrace::siginfo(pid)?;
+        // Sent by kill() and the like.
+        if info.si_code <= 0 {
+            return Ok(());
+        }
+        let fault = Fault { signal, rip: regs.rip, rsp: regs.rsp, addr: unsafe { info.si_addr() } as u64 };
+        let (last, count) = self.faults.entry(pid).or_insert((fault, 0));
+        if *last != fault {
+            (*last, *count) = (fault, 0);
+        }
+        *count += 1;
+        if *count >= self.max_repeated_faults {
+            self.signal_loop = Some(fault);
+        }
+        Ok(())
     }
 
     fn on_exec(&mut self, pid: pid_t) -> Result<()> {
@@ -828,7 +875,7 @@ fn signal_frame_flags(regs: &user_regs_struct) -> u64 {
     }
 }
 
-fn signal_name(signal: i32) -> String {
+pub fn signal_name(signal: i32) -> String {
     const NAMES: [&str; 31] = [
         "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM",
         "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF",

@@ -73,7 +73,8 @@ range is printed with context.
 
 Missing data never counts as equivalent, even if it is missing on both sides: a
 range whose END was not reached, that was requested but never started, or that
-has no events left to compare, and a recording that was cut short. If the last
+has no events left to compare, and a recording that was cut short. The exit code
+is 1 then, whatever `--only` and `--ignore` say. If the last
 range has no END, the exit status of the target is compared, too. A target that
 is stopped by `--duration` after its last END is fine.
 
@@ -130,6 +131,12 @@ failure or if a range is incomplete (`INCOMPLETE`), with the reason in a `WINETR
 bad arguments; 127 if the command cannot be executed. On timeout (`--duration`),
 SIGINT, SIGTERM, SIGHUP and SIGQUIT the target is killed, also if simpletrace
 itself gets killed.
+
+A target whose signal or exception handler returns to a faulting instruction without
+having fixed anything faults forever. After 10,000 identical faults in a row (same
+thread, signal, instruction, stack pointer and address) it is killed, too, and the
+outcome is `SIGNAL_LOOP`. `--max-repeated-faults` changes the limit; 0 turns it off,
+e.g. for a program that emulates memory accesses in a handler.
 
 `SIMPLETRACE_LOG` (or `WINETRACE_LOG`) sets the log level: `error`, `warn`,
 `info` (default), `debug` or `trace`.

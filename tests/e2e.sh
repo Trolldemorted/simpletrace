@@ -131,6 +131,20 @@ native() {
     compare endless-equal 0 endless-1.out endless-2.out
     head -n 60 endless-1.out >cut.out
     compare cut-short 1 cut.out cut.out
+    # Nor does the exit code depend on the filter.
+    compare unloaded-end-only 1 --only no.such.module unloaded-end-1.out unloaded-end-2.out
+
+    # Faults forever, inside and before the range.
+    gcc -O1 -o faults "$fixtures/fault-loop.c"
+    trace fault-loop 1 --trace 'faults!fault' ./faults
+    expect fault-loop OUTCOME=SIGNAL_LOOP
+    trace fault-loop-outside 1 --trace 0x1 ./faults
+    expect fault-loop-outside OUTCOME=SIGNAL_LOOP
+    trace fault-limit 1 --max-repeated-faults 100 --trace 'faults!fault' ./faults
+    trace fault-finite 0 --trace 'faults!fault' ./faults -- finite
+    duration=3 trace fault-unlimited 1 --max-repeated-faults 0 --trace 'faults!fault' ./faults
+    expect fault-unlimited OUTCOME=TIMEOUT_ABORT
+
     # The verdict does not depend on the log level.
     SIMPLETRACE_LOG=off trace quiet 0 --trace 'prog!traced' ./prog
     compare quiet-equal 0 quiet.out endless-1.out
@@ -212,6 +226,11 @@ wine_tests() {
     $cc -O1 -o bp.exe "$fixtures/breakpoint.c"
     trace breakpoint 0 bp.exe --trace 'bp.exe!_traced:bp.exe!_finish' -- wine ./bp.exe
     expect breakpoint '"kind":"EXIT","code":0,'
+
+    $cc -O1 -o faults.exe "$fixtures/fault-loop.c"
+    trace fault-loop 1 faults.exe --trace 'faults.exe!_main:faults.exe!_fault' -- wine ./faults.exe
+    expect fault-loop OUTCOME=SIGNAL_LOOP
+    trace fault-finite 0 faults.exe --trace 'faults.exe!_main:faults.exe!_fault' -- wine ./faults.exe finite
 
     # Started by another Windows program, and spelt differently.
     cp orig.exe Mixed.exe

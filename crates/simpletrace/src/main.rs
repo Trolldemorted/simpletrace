@@ -109,7 +109,7 @@ fn run(args: Args, launch: Launch) -> Result<ExitCode> {
 
     let duration = (args.duration > 0).then(|| Duration::from_secs(args.duration));
     let requested = args.trace.len();
-    let mut tracer = Tracer::new(args.trace, launch.probe, pid);
+    let mut tracer = Tracer::new(args.trace, launch.probe, pid, args.max_repeated_faults);
     let outcome = tracer.run(duration)?;
     let fired = tracer.fired();
     let target_ended = matches!(outcome, Outcome::Success | Outcome::TargetKilled);
@@ -131,6 +131,12 @@ fn run(args: Args, launch: Launch) -> Result<ExitCode> {
         Outcome::BpNeverFired => "BP_NEVER_FIRED: target exited without reaching the anchor".to_string(),
         Outcome::Timeout => format!("TIMEOUT_ABORT: duration expired, trace is cut short (bp_fired={fired})"),
         Outcome::TargetKilled => format!("TARGET_KILLED: target was killed by a signal (bp_fired={fired})"),
+        Outcome::SignalLoop { signal, rip } => format!(
+            "SIGNAL_LOOP: target killed after raising {} at 0x{rip:x} {} times in a row; \
+             see --max-repeated-faults (bp_fired={fired})",
+            tracer::signal_name(signal),
+            args.max_repeated_faults
+        ),
         Outcome::Interrupted => format!("INTERNAL: interrupted by a signal (bp_fired={fired})"),
     };
     log::error!("WINETRACE_OUTCOME={message}");
