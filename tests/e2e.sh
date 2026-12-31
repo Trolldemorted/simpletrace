@@ -19,10 +19,14 @@ wineserver=$(type -P wineserver || find /usr/lib /opt -name 'wineserver*' -type 
 [ $# -gt 0 ] || set -- native wine
 
 # check NAME EXPECTED_EXIT_CODE COMMAND...; stdout goes to NAME.out
+# Seconds until a test counts as hanging. The longest ones take 30 s on a fast machine
+# and 150 s on a CI runner.
+limit=600
+
 check() {
     local name=$1 want=$2 rc
     shift 2
-    timeout "$((${duration:-100} + 10))" "$@" >"$name.out" 2>"$name.err"
+    timeout "$((${duration:-$limit} + 10))" "$@" >"$name.out" 2>"$name.err"
     rc=$?
     if [ "$rc" = "$want" ]; then
         echo "ok    $name"
@@ -35,7 +39,7 @@ check() {
 trace() { # NAME EXPECTED_EXIT_CODE ARGS...
     local name=$1 want=$2
     shift 2
-    check "$name" "$want" "$BIN/simpletrace" --format ndjson --duration "${duration:-100}" --status "$name.status" "$@"
+    check "$name" "$want" "$BIN/simpletrace" --format ndjson --duration "${duration:-$limit}" --status "$name.status" "$@"
     # The file and the last event say the same.
     [ "$want" != 0 ] && [ "$want" != 1 ] || tail -n 1 "$name.out" | grep -qF "\"status\":$(cat "$name.status")" ||
         { echo "FAIL  $name: --status differs from OUTCOME"; failed=1; }
@@ -407,7 +411,7 @@ wine_tests() {
 
 full() {
     wine_env
-    duration=400 trace first 0 orig.exe --trace '@first:orig.exe!_mainCRTStartup' -- wine ./orig.exe
+    trace first 0 orig.exe --trace '@first:orig.exe!_mainCRTStartup' -- wine ./orig.exe
     expect first '"phase_number":2'
 }
 
