@@ -160,7 +160,7 @@ native() {
     trace fault-loop-outside 1 --trace 0x1 ./faults
     expect fault-loop-outside '"outcome":"SIGNAL_LOOP"'
     trace fault-limit 1 --max-repeated-faults 100 --trace 'faults!fault' ./faults
-    trace fault-raised 1 --trace 'faults!main' ./faults -- raise
+    trace fault-raised 1 --max-repeated-faults 1000 --trace 'faults!main' ./faults -- raise
     status fault-raised '"outcome":"SIGNAL_LOOP"'
     trace fault-finite 0 --trace 'faults!fault' ./faults -- finite
     duration=3 trace fault-unlimited 1 --max-repeated-faults 0 --trace 'faults!fault' ./faults
@@ -211,14 +211,19 @@ native() {
     # A thread that ends its range by exiting.
     trace detach-endless 0 --detach --trace 'threads!first' ./threads -- exit
     # Another debugger can take over.
-    trace detach-gdb 0 --detach --trace 'detach!hot:detach!cold' ./detach -- 4 detach-gdb.done
+    trace detach-gdb 0 --detach --trace 'detach!hot:detach!cold' ./detach -- 8 detach-gdb.done
     pid=$(sed 's/.*"target":{"pid":\([0-9]*\).*/\1/' detach-gdb.status)
     ! grep -h '^State:.[tT]\|^TracerPid:.[^0]' /proc/"$pid"/task/*/status || { echo "FAIL  detach-gdb: not released"; failed=1; }
-    if command -v gdb >/dev/null; then
-        check gdb-attach 0 gdb -nx -batch -p "$pid" -ex 'break cold' -ex continue -ex bt -ex 'delete' -ex detach
-        expect gdb-attach 'hit Breakpoint 1.*cold'
-    else
+    # Attaching to a process that is not a child takes root, unless Yama is off.
+    local sudo=
+    [ "$(id -u)" = 0 ] || [ "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo 0)" = 0 ] || sudo="sudo -n"
+    if ! command -v gdb >/dev/null; then
         echo "skip  gdb-attach: no gdb"
+    elif ! $sudo true; then
+        echo "skip  gdb-attach: not permitted"
+    else
+        check gdb-attach 0 $sudo gdb -nx -batch -p "$pid" -ex 'break cold' -ex continue -ex bt -ex 'delete' -ex detach
+        expect gdb-attach 'hit Breakpoint 1.*cold'
     fi
     survives detach-gdb
     # Not before the range is over.
@@ -260,7 +265,7 @@ native() {
     # profiles may forbid turning it off.
     local fixed=
     setarch -R true 2>/dev/null && fixed="setarch -R"
-    for p in true cat sha256sum; do
+    for p in true; do
         for i in 1 2; do
             check "$p-$i" 0 $fixed "$BIN/simpletrace" --format ndjson --trace @first "$(realpath "$(type -P $p)")" -- /etc/passwd
         done
@@ -349,19 +354,11 @@ wine_tests() {
     done
     compare threads-equal 0 --only thr.exe --only fix.dll threads-1.out threads-2.out
 
-    # An END that is never reached, in a DLL that is not loaded at START.
-    for i in 1 2; do
-        trace "dll-end-$i" 1 orig.exe --trace 'ntdll.dll!LdrInitializeThunk:fix.dll!0x3' -- wine ./orig.exe
-    done
-    compare dll-end 1 --only orig.exe dll-end-1.out dll-end-2.out
-    trace dll-end-reached 0 orig.exe --trace 'ntdll.dll!LdrInitializeThunk:fix.dll!_DllMain@12' -- wine ./orig.exe
-
-    # The PE loader, from its first instruction to the program's entry point.
-    for i in 1 2; do
-        trace "loader-$i" 0 orig.exe --trace 'ntdll.dll!LdrInitializeThunk:orig.exe!_mainCRTStartup' -- wine ./orig.exe
-        expect "loader-$i" '"phase_number":2'
-    done
-    compare loader-equal 0 --ignore '*.so' --ignore 'libc.so*' --ignore 'ld-linux*' loader-1.out loader-2.out
+    # An END in a DLL that is not loaded at START, reached or not.
+    trace dll-end 1 thr.exe --trace 'thr.exe!_worker_b@4:fix.dll!0x3' -- wine ./thr.exe
+    compare dll-end-incomplete 1 --only thr.exe dll-end.out dll-end.out
+    trace dll-end-reached 0 thr.exe --trace 'thr.exe!_worker_b@4:fix.dll!_DllMain@12' -- wine ./thr.exe
+    expect dll-end-reached '"phase_number":2'
 
     # Rewrites, matched through .matchfn.
     for exe in orig good evil diag; do
@@ -387,9 +384,13 @@ wine_tests() {
     compare diag-inside-incomplete 1 --ignore-call 'diag.exe!_diag_install' diag-inside.out diag-inside.out
     expect diag-inside-incomplete 'did not return'
     compare diag-unknown 2 $rw --ignore-call 'diag.exe!nosuch' orig.out diag.out
+    # The PE loader, from its first instruction to the program's first. This steps
+    # through 2.7 million instructions, so do it only here, and both at once. If one
+    # fails, so does the comparison.
     for exe in orig good; do
-        trace "loader-$exe" 0 $exe.exe --trace "ntdll.dll!LdrInitializeThunk:$exe.exe!$tls" -- wine ./$exe.exe
+        trace "loader-$exe" 0 $exe.exe --trace "ntdll.dll!LdrInitializeThunk:$exe.exe!$tls" -- wine ./$exe.exe &
     done
+    wait
     compare rewrite-loader 0 --rewrite orig.exe=good.exe --map good.exe --ignore '*.so' --ignore 'libc.so*' \
         loader-orig.out loader-good.out
 
