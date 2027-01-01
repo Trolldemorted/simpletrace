@@ -51,6 +51,22 @@ is recorded.
 Which of several threads gets to START first can differ between runs. If they do
 different work there, choose a START that only one of them reaches.
 
+### Signals outside of the ranges
+
+Calls and returns are recorded only inside of the ranges, but signals (`STOPPED`), new
+threads and processes (`FORK`, `VFORK`, `CLONE`) and exits (`EXIT`) for the whole
+session and for all threads. Many Windows programs handle access violations all the
+time, which can make up most of a trace.
+
+`--only-ranges` records these events only for the thread that is being recorded, while
+it is inside of a range. The `EXIT` of the target and the events that describe its
+modules are always recorded, because `simpletrace-diff` needs them. The log says how
+many events were left out. If the target dies of a signal after the range, its name is
+still in the outcome, but where it happened is not.
+
+The target stops shortly for every signal all the same. If it does not have to stay
+under control after the last range, `--detach` avoids that as well.
+
 ### Letting the target run on
 
 With `--detach`, simpletrace stops recording once the last range is over, detaches from

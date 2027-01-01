@@ -28,6 +28,9 @@ simpletrace --format ndjson --duration 600 --trace 0x63c947:0x63ca80 Game.exe --
 simpletrace-diff a.trace b.trace; echo $?
 ```
 
+Signals are recorded for the whole session, not only inside of the ranges. Add
+`--only-ranges` unless you need them: games under wine can raise hundreds of thousands.
+
 If the program should go on after the last range (a game that never exits, or to
 attach gdb to it), add `--detach`: simpletrace then exits as soon as the last range is
 over and leaves the program running untraced; its pid is `.target.pid` of the

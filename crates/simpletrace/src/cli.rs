@@ -41,6 +41,12 @@ pub struct Args {
     #[arg(long)]
     pub detach: bool,
 
+    /// Record signals (STOPPED), new threads and processes (FORK, VFORK, CLONE) and
+    /// the EXIT of threads only if they concern the thread that is being recorded,
+    /// inside of a range. By default, they are recorded for the whole session.
+    #[arg(long)]
+    pub only_ranges: bool,
+
     /// Kill the target once it has raised the same fault this many times in a row,
     /// at the same instruction and address: its handler returns without having
     /// fixed anything. 0 = never.

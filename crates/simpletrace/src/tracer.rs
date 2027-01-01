@@ -129,6 +129,10 @@ pub struct Tracer<'a> {
     /// `interrupted`: they must not get to START before it is set everywhere.
     held: Vec<(pid_t, i32)>,
     held_since: Option<Instant>,
+    /// Leave out what happens outside of the ranges, see `emit_aside`.
+    only_ranges: bool,
+    /// Number of events left out.
+    left_out: u64,
     /// Leave the target alone after the last range.
     detach: bool,
     /// Doing so: every tracee was asked to stop, and is detached once it does.
@@ -176,6 +180,7 @@ impl<'a> Tracer<'a> {
         probe: Option<String>,
         launcher: pid_t,
         detach: bool,
+        only_ranges: bool,
         max_repeated_faults: u64,
         report: &'a mut Report,
     ) -> Self {
@@ -191,6 +196,8 @@ impl<'a> Tracer<'a> {
             held: Vec::new(),
             held_since: None,
             detach,
+            only_ranges,
+            left_out: 0,
             detaching: false,
             max_repeated_faults,
             faults: BTreeMap::new(),
@@ -220,6 +227,9 @@ impl<'a> Tracer<'a> {
         if !matches!(result, Ok(Stop::ExecFailed | Stop::PtraceDenied | Stop::Detached)) {
             let exited = matches!(result, Ok(Stop::TargetExited | Stop::BpNeverFired | Stop::TargetKilled));
             self.shutdown(!exited);
+        }
+        if self.left_out > 0 {
+            log::info!("--only-ranges left out {} events", self.left_out);
         }
         result
     }
@@ -281,8 +291,9 @@ impl<'a> Tracer<'a> {
                 }
             }
             if !libc::WIFSTOPPED(status) {
-                output::emit(pid, &Event::Exit { code: status })?;
+                let exit = Event::Exit { code: status };
                 if self.target == Some(pid) {
+                    output::emit(pid, &exit)?;
                     self.on_target_exit(status);
                     return Ok(match (libc::WIFEXITED(status), self.fired) {
                         (false, _) => Stop::TargetKilled,
@@ -290,6 +301,7 @@ impl<'a> Tracer<'a> {
                         (true, true) => Stop::TargetExited,
                     });
                 }
+                self.emit_aside(pid, &exit)?;
                 self.on_thread_exit(pid)?;
                 if self.is_over() {
                     self.start_detaching()?;
@@ -568,7 +580,7 @@ impl<'a> Tracer<'a> {
                 ptrace::block_sigtrap(pid, true)?;
             }
         }
-        output::emit(pid, &Event::Stopped { signal: signal_name(signal), rip })?;
+        self.emit_aside(pid, &Event::Stopped { signal: signal_name(signal), rip })?;
         Ok(signal)
     }
 
@@ -643,7 +655,17 @@ impl<'a> Tracer<'a> {
             libc::PTRACE_EVENT_CLONE => Event::Clone { parent_pid, child_pid, detached },
             _ => return Ok(()),
         };
-        Ok(output::emit(pid, &event)?)
+        self.emit_aside(pid, &event)
+    }
+
+    /// Report an event that is not about the recorded code itself, and that may
+    /// come from anywhere at any time.
+    fn emit_aside(&mut self, pid: pid_t, event: &Event) -> Result<()> {
+        if self.only_ranges && self.stepped != Some(pid) {
+            self.left_out += 1;
+            return Ok(());
+        }
+        Ok(output::emit(pid, event)?)
     }
 
     /// Whether `pid` is a process of no interest, to be detached.

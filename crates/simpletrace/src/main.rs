@@ -126,7 +126,8 @@ fn run(args: Args, launch: Launch, report: &mut Report) -> Result<(Outcome, Stri
 
     let duration = (args.duration > 0).then(|| Duration::from_secs(args.duration));
     let stop =
-        Tracer::new(args.trace, launch.probe, pid, args.detach, args.max_repeated_faults, report).run(duration)?;
+        Tracer::new(args.trace, launch.probe, pid, args.detach, args.only_ranges, args.max_repeated_faults, report)
+            .run(duration)?;
     let status = report.status();
     let counts = format!("{} of {} ranges completed", status.completed, status.requested);
     Ok(match stop {

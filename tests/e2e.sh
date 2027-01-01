@@ -200,6 +200,19 @@ native() {
     status live-KILL '"outcome":null'
     [ -z "$(ls ./*.tmp 2>/dev/null)" ] || { echo "FAIL  status: temporary files left"; failed=1; }
 
+    # --only-ranges leaves out all noise, but nothing that the comparison needs.
+    gcc -O1 -pthread -o noise "$fixtures/noise.c"
+    trace noise-all 0 --trace 'noise!traced:noise!after' ./noise
+    trace noise-ranges 0 --only-ranges --trace 'noise!traced:noise!after' ./noise
+    counts() { # NAME: number of STOPPED, CLONE and EXIT events
+        echo "$(grep -c '"kind":"STOPPED"' "$1.out") $(grep -c '"kind":"CLONE"' "$1.out") $(grep -c '"kind":"EXIT"' "$1.out")"
+    }
+    [ "$(counts noise-ranges)" = "3 3 1" ] || { echo "FAIL  noise-ranges: $(counts noise-ranges)"; failed=1; }
+    [ "$(grep -c '"kind":"CLONE"' noise-all.out)" = 104 ] || { echo "FAIL  noise-all: $(counts noise-all)"; failed=1; }
+    expect noise-ranges 'only-ranges left out [0-9]* events'
+    trace quiet-ranges 0 --only-ranges --trace 'prog!traced' ./prog
+    compare quiet-ranges-equal 0 quiet-ranges.out endless-1.out
+
     # --detach leaves the target running, whatever its threads and children do.
     gcc -O1 -pthread -o detach "$fixtures/detach.c"
     local pid
@@ -330,6 +343,10 @@ wine_tests() {
     trace fault-loop 1 faults.exe --trace 'faults.exe!_main:faults.exe!_fault' -- wine ./faults.exe
     expect fault-loop '"outcome":"SIGNAL_LOOP"'
     trace fault-finite 0 faults.exe --trace 'faults.exe!_main:faults.exe!_fault' -- wine ./faults.exe finite
+    trace fault-ranges 0 faults.exe --only-ranges --trace 'faults.exe!_main:faults.exe!_fault' -- wine ./faults.exe finite
+    [ "$(grep -c SIGSEGV fault-finite.out)" = 500 ] && ! grep -q STOPPED fault-ranges.out ||
+        { echo "FAIL  fault-ranges: signals after the range"; failed=1; }
+    compare fault-ranges-equal 0 --only faults.exe fault-finite.out fault-ranges.out
 
     # Started by another Windows program, and spelt differently.
     cp orig.exe Mixed.exe
