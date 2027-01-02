@@ -363,11 +363,29 @@ wine_tests() {
     trace other-case 0 Mixed.exe --trace 'mixed.EXE!_traced:Mixed.exe!_finish' -- wine ./MIXED.exe
     compare via-cmd-equal 0 via-cmd.out via-start.out
 
+    # wine starts these in a child of the launched process: without ".exe", and if the
+    # address that the program prefers is taken. Not every version of wine can do the latter.
+    local range='orig.exe!_traced:orig.exe!_finish'
+    trace launcher 0 orig.exe --trace "$range" -- wine orig
+    expect launcher "only wine's start.exe"
+    compare launcher-equal 0 --only orig.exe via-cmd.out launcher.out
+    trace launcher-address 0 orig.exe --trace "$(va _traced):$(va _finish)" -- wine orig
+    compare launcher-address-equal 0 --only orig.exe via-cmd.out launcher-address.out
+    # The launcher gets to this START, too, and even before the program.
+    trace launcher-ntdll 0 orig.exe --trace 'ntdll.dll!NtContinue:orig.exe!_main' -- wine orig
+    $cc -O1 -Wl,--image-base,0x7ffd0000 -o taken.exe "$fixtures/premain.c" fix.dll
+    if wine ./taken.exe >/dev/null 2>&1; then
+        trace launcher-taken 0 taken.exe --trace 'taken.exe!_traced:taken.exe!_finish' -- wine ./taken.exe
+        expect launcher-taken "only wine's start.exe"
+    fi
+
     $cc -O1 -o detach.exe "$fixtures/detach.c"
     for i in 1 2 3; do
         trace "detach-$i" 0 --detach --trace 'detach.exe!_hot:detach.exe!_cold' detach.exe -- wine ./detach.exe 2 "detach-$i.done"
         survives "detach-$i"
     done
+    trace launcher-detach 0 --detach --trace 'detach.exe!_hot:detach.exe!_cold' detach.exe -- wine detach 2 launcher-detach.done
+    survives launcher-detach
 
     # Only worker threads enter the ranges; one of them loads the DLL.
     $cc -O1 -o thr.exe "$fixtures/threads-pe.c"

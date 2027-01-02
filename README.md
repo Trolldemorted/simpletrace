@@ -216,6 +216,11 @@ Where the API description left room:
   target has a handler for them. SIGSTOP always is.
 * `detached` is true for processes that are not followed: all those created once
   the target is known. wineserver has to be able to ptrace them.
+* Wine sometimes runs its own `start.exe` in the launched process, which then starts
+  the program in another one: if the name lacks the `.exe`, if the program needs the
+  other loader (32 or 64 bit), or if its preferred address is taken. simpletrace
+  follows it there. Only a range that has already started, from `@first`, stays in
+  the launched process.
 * `PHASE` numbers keep increasing over all ranges: 2n+1 starts range n, 2n+2 ends it.
 * `LOG.pid` is 0 before the target is launched.
 

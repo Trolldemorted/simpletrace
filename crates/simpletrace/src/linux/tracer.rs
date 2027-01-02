@@ -102,7 +102,10 @@ pub struct Tracer<'a> {
     launcher: pid_t,
     /// The target process.
     target: Option<pid_t>,
-    /// Its threads, with the breakpoint that is set in each.
+    /// Processes and threads that looked like the target, but turned out to be wine's
+    /// launcher, see `reject_launcher`. Until they exec, this goes for their children, too.
+    rejected: BTreeSet<pid_t>,
+    /// The target's threads, with the breakpoint that is set in each.
     threads: BTreeMap<pid_t, Option<u64>>,
     /// The thread being stepped.
     stepped: Option<pid_t>,
@@ -168,6 +171,7 @@ impl<'a> Tracer<'a> {
             probe,
             launcher,
             target: None,
+            rejected: BTreeSet::new(),
             threads: BTreeMap::new(),
             stepped: None,
             interrupted: BTreeSet::new(),
@@ -586,6 +590,7 @@ impl<'a> Tracer<'a> {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         output::emit(pid, &Event::Exec { binary })?;
+        self.rejected.remove(&pid);
         if !self.is_final {
             // Another process replaces a wrapper only if it runs the program.
             let found = self.classify(pid);
@@ -622,6 +627,13 @@ impl<'a> Tracer<'a> {
 
     fn on_new_child(&mut self, pid: pid_t, kind: i32) -> Result<()> {
         let child_pid = ptrace::event_msg(pid)?;
+        if kind != libc::PTRACE_EVENT_CLONE && self.target.is_some_and(|t| t == pid || self.threads.contains_key(&pid))
+        {
+            self.reject_launcher(pid)?;
+        }
+        if self.rejected.contains(&pid) {
+            self.rejected.insert(child_pid);
+        }
         let detached = self.releases(child_pid);
         let parent_pid = pid;
         let event = match kind {
@@ -656,7 +668,42 @@ impl<'a> Tracer<'a> {
         self.adopt(pid, self.classify(pid))
     }
 
+    /// If wine cannot run the program in the process that was launched, it runs its own
+    /// `start.exe` there, which starts the program in another process. That happens if
+    /// the file name lacks the `.exe`, if the program needs another loader (32 or 64
+    /// bit), or if its preferred address is taken. The command line looks the same, so
+    /// this shows only once `start.exe` is mapped. Returns whether that is so; then,
+    /// the target is still to come. `pid` is a stopped thread of the target.
+    fn reject_launcher(&mut self, pid: pid_t) -> Result<bool> {
+        let Some(probe) = &self.probe else { return Ok(false) };
+        if !self.is_final || self.state == State::Done || self.fired && self.maps.image(probe).is_some() {
+            return Ok(false);
+        }
+        let maps = ModuleMap::read(pid)?;
+        if maps.image("start.exe").is_none() || maps.image(probe).is_some() {
+            return Ok(false);
+        }
+        if self.state == State::Tracing {
+            log::warn!("[{pid}] is only wine's start.exe; the program runs in another process, which is not recorded");
+            return Ok(false);
+        }
+        log::info!("[{pid}] is only wine's start.exe; waiting for the program itself");
+        ptrace::disarm(pid)?;
+        self.rejected.extend(std::mem::take(&mut self.threads).into_keys());
+        self.target = None;
+        self.is_final = false;
+        self.armed = None;
+        self.unresolved = false;
+        self.interrupted.clear();
+        self.report.update(|status| (status.target.pid, status.target.state) = (None, TargetState::NotFound));
+        self.release_held()?;
+        Ok(true)
+    }
+
     fn classify(&self, pid: pid_t) -> Match {
+        if self.rejected.contains(&pid) {
+            return Match::No;
+        }
         self.probe.as_ref().map_or(Match::Program, |probe| detect::classify(pid, probe))
     }
 
@@ -687,6 +734,10 @@ impl<'a> Tracer<'a> {
             let regs = ptrace::regs(pid)?;
             if code == ptrace::TRAP_HWBKPT && breakpoint == Some(regs.rip) {
                 if self.armed == breakpoint {
+                    let first = matches!(self.ranges[self.current].start, Some(Anchor::First));
+                    if !first && self.reject_launcher(pid)? {
+                        return Ok(0);
+                    }
                     self.armed = None;
                     self.start_range(pid, &regs)?;
                 }
@@ -705,6 +756,11 @@ impl<'a> Tracer<'a> {
                 }
                 return self.on_step(pid, &regs).map(|()| 0);
             }
+        }
+        if code == ptrace::TRAP_HWBKPT && self.rejected.contains(&pid) {
+            // Set while it looked like the target.
+            ptrace::disarm(pid)?;
+            return Ok(0);
         }
         // si_code SIGTRAP marks a ptrace notification, not a signal.
         if code == libc::SIGTRAP {
