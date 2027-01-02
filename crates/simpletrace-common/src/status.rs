@@ -21,6 +21,10 @@ pub struct Status {
     pub completed: usize,
     pub ranges: Vec<RangeStatus>,
     pub target: TargetStatus,
+    /// Number of events that `--only-ranges` left out; null if it was not given. Traces
+    /// from before this field existed do not have it, and can still be read.
+    #[serde(default)]
+    pub left_out: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +117,7 @@ impl Status {
                 .map(|(start, end)| RangeStatus { start, end, state: RangeState::Waiting })
                 .collect(),
             target: TargetStatus { pid: None, state: TargetState::NotFound, exit_code: None, signal: None },
+            left_out: None,
         }
     }
 

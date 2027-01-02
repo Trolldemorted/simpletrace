@@ -84,6 +84,7 @@ event stream. It is valid at any time, also while the recording is running (then
 ```sh
 jq -e '.outcome != null and .completed == .requested' a.json
 jq '{outcome, message, ranges, target}' a.json    # which range is missing, and how the program ended
+jq .left_out a.json    # null: everything was recorded; a number: events that --only-ranges left out
 ```
 
 | Outcome (exit code 1) | Meaning, and what to check |

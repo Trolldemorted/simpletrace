@@ -109,6 +109,8 @@ foreach ($bits in 32, 64) {
     Expect fault-loop '"outcome":"SIGNAL_LOOP"'
     Trace fault-finite 0 ('--trace', "faults.exe!${u}main:faults.exe!${u}fault", 'faults.exe', '--', 'finite')
     Trace fault-ranges 0 ('--only-ranges', '--trace', "faults.exe!${u}main:faults.exe!${u}fault", 'faults.exe', '--', 'finite')
+    Expect fault-ranges '"left_out":[1-9]\d*}' fault-ranges.status
+    Expect fault-finite '"left_out":null}' fault-finite.status
     Result 'fault-ranges: no signals' ((Select-String ACCESS_VIOLATION fault-finite.out).Count -eq 500 -and -not (Select-String -Quiet STOPPED fault-ranges.out)) 'signals'
 
     # Breakpoints do not come back or get lost with the registers that a handler restores.

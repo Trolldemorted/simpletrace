@@ -115,7 +115,6 @@ pub struct Tracer<'a> {
     /// Leave out what happens outside of the ranges, see `emit_aside`.
     only_ranges: bool,
     /// Number of events left out.
-    left_out: u64,
     /// Leave the target alone after the last range.
     detach: bool,
     /// Doing so: every tracee was asked to stop, and is detached once it does.
@@ -177,7 +176,6 @@ impl<'a> Tracer<'a> {
             held_since: None,
             detach,
             only_ranges,
-            left_out: 0,
             detaching: false,
             max_repeated_faults,
             faults: BTreeMap::new(),
@@ -206,8 +204,8 @@ impl<'a> Tracer<'a> {
             let exited = matches!(result, Ok(Stop::TargetExited | Stop::BpNeverFired | Stop::TargetKilled));
             self.shutdown(!exited);
         }
-        if self.left_out > 0 {
-            log::info!("--only-ranges left out {} events", self.left_out);
+        if let Some(n @ 1..) = self.report.status().left_out {
+            log::info!("--only-ranges left out {n} events");
         }
         result
     }
@@ -640,7 +638,7 @@ impl<'a> Tracer<'a> {
     /// come from anywhere at any time.
     fn emit_aside(&mut self, pid: pid_t, event: &Event) -> Result<()> {
         if self.only_ranges && self.stepped != Some(pid) {
-            self.left_out += 1;
+            self.report.leave_out();
             return Ok(());
         }
         Ok(output::emit(pid, event)?)

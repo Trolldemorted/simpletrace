@@ -210,6 +210,14 @@ native() {
     [ "$(counts noise-ranges)" = "3 3 1" ] || { echo "FAIL  noise-ranges: $(counts noise-ranges)"; failed=1; }
     [ "$(grep -c '"kind":"CLONE"' noise-all.out)" = 104 ] || { echo "FAIL  noise-all: $(counts noise-all)"; failed=1; }
     expect noise-ranges 'only-ranges left out [0-9]* events'
+    expect noise-ranges '"kind":"OUTCOME".*"left_out":[1-9][0-9]*}'
+    expect noise-all '"kind":"OUTCOME".*"left_out":null}'
+    # The number is exact: what is missing compared to a full trace.
+    local all ranges
+    trace count-all 0 --trace 'noise!traced:noise!after' ./noise -- quiet
+    trace count-ranges 0 --only-ranges --trace 'noise!traced:noise!after' ./noise -- quiet
+    all=$(counts count-all) ranges=$(counts count-ranges)
+    expect count-ranges "\"kind\":\"OUTCOME\".*\"left_out\":$((${all// /+} - (${ranges// /+})))}"
     trace quiet-ranges 0 --only-ranges --trace 'prog!traced' ./prog
     compare quiet-ranges-equal 0 quiet-ranges.out endless-1.out
 

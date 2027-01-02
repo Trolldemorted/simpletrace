@@ -129,6 +129,7 @@ class Status(Strict):
     completed: int
     ranges: list[RangeStatus]
     target: TargetStatus
+    left_out: Optional[int]
 
 
 class Outcome(Event):

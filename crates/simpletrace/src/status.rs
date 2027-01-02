@@ -34,9 +34,10 @@ pub struct Report {
 
 impl Report {
     /// Replaces a file left by an earlier run at once.
-    pub fn new(path: Option<PathBuf>, ranges: &[TraceRange]) -> Result<Self> {
+    pub fn new(path: Option<PathBuf>, ranges: &[TraceRange], only_ranges: bool) -> Result<Self> {
         let name = |anchor: &Option<Anchor>| anchor.as_ref().map(Anchor::to_string);
-        let status = Status::new(ranges.iter().map(|r| (name(&r.start), name(&r.end))).collect());
+        let mut status = Status::new(ranges.iter().map(|r| (name(&r.start), name(&r.end))).collect());
+        status.left_out = only_ranges.then_some(0);
         if let Some(path) = &path {
             write(path, &status).with_context(|| format!("cannot write `{}`", path.display()))?;
         }
@@ -56,6 +57,12 @@ impl Report {
                 log::warn!("cannot write `{}`: {e}", path.display());
             }
         }
+    }
+
+    /// Count an event that `--only-ranges` leaves out. There can be hundreds of thousands,
+    /// so the file gets the new number only with the next other change.
+    pub fn leave_out(&mut self) {
+        *self.status.left_out.get_or_insert(0) += 1;
     }
 
     pub fn set_range(&mut self, index: usize, state: RangeState) {

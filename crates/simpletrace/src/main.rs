@@ -32,7 +32,7 @@ const FATAL: &str = if cfg!(windows) { "an unhandled exception" } else { "a sign
 fn main() -> ExitCode {
     let mut args = Args::parse();
     init_logging(args.format);
-    let mut report = match Report::new(args.status.take(), &args.trace) {
+    let mut report = match Report::new(args.status.take(), &args.trace, args.only_ranges) {
         Ok(report) => report,
         Err(e) => {
             eprintln!("simpletrace: {e:#}");

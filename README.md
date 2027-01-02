@@ -64,8 +64,8 @@ time, which can make up most of a trace.
 
 `--only-ranges` records these events only for the thread that is being recorded, while
 it is inside of a range. The `EXIT` of the target and the events that describe its
-modules are always recorded, because `simpletrace-diff` needs them. The log says how
-many events were left out. If the target dies of a signal after the range, its name is
+modules are always recorded, because `simpletrace-diff` needs them. `left_out` in the
+[status](#what-happened) says how many events were left out. If the target dies of a signal after the range, its name is
 still in the outcome, but where it happened is not.
 
 The target stops shortly for every signal all the same. If it does not have to stay
@@ -161,8 +161,8 @@ prints one JSON event per line, including the log; the target's own stdout then
 goes to stderr. The schema is described by `crates/simpletrace-common` and `tests/schema.py`.
 
 `simpletrace-diff` checks every line of a trace against that format. A field or event
-kind that it does not know, at any level, and a missing field are errors (exit code
-2) that name the file, the line and the field, for example if a newer version wrote
+kind that it does not know, at any level, and a missing field (except for `left_out`,
+which older traces do not have) are errors (exit code 2) that name the file, the line and the field, for example if a newer version wrote
 the trace. Nothing is dropped silently.
 
 ### What happened?
@@ -173,7 +173,8 @@ the trace. Nothing is dropped silently.
 {"outcome":"TIMEOUT_ABORT","message":"--duration expired with 1 of 2 ranges completed","tracer_pid":4711,
  "requested":2,"completed":1,
  "ranges":[{"start":"a.exe!_f","end":"a.exe!_g","state":"COMPLETED"},{"start":"0x401000","end":null,"state":"INCOMPLETE"}],
- "target":{"pid":4720,"state":"KILLED","exit_code":null,"signal":null}}
+ "target":{"pid":4720,"state":"KILLED","exit_code":null,"signal":null},
+ "left_out":null}
 ```
 
 It exists as soon as the arguments are parsed, and every change replaces it
@@ -193,6 +194,8 @@ simpletrace itself was killed. If the command line cannot be parsed at all (exit
 * State of the target: `NOT_FOUND`, `RUNNING`, `EXITED` (with `exit_code`),
   `SIGNALED` (with `signal`), `DETACHED` (left running, see `--detach`), `KILLED` (by
   simpletrace).
+* `left_out`: the number of events that `--only-ranges` left out, or null without that
+  option. While the recording is running, it is as old as the last other change.
 
 The same object is the `status` of the `OUTCOME` event that ends every orderly ndjson
 recording, whatever the log level; `simpletrace-diff` needs that event. In text mode,

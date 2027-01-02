@@ -496,6 +496,14 @@ mod tests {
         Event::Outcome { status }.to_json(1, "") + "\n"
     }
 
+    #[test]
+    fn traces_without_left_out() {
+        let new = trace("a.exe", 0x40_0000, 16, 1, true);
+        let old = new.replace(",\"left_out\":null", "");
+        assert_ne!(old, new);
+        assert!(!diverges(&old, &new, &[]));
+    }
+
     fn diverges(a: &str, b: &str, extra: &[&str]) -> bool {
         let args = args(extra);
         let (a, b) = (parse(a, &args, &[]).unwrap(), parse(b, &args, &[]).unwrap());

@@ -1,5 +1,5 @@
 // Fixture: signals and threads before, inside and after the range, and signals in
-// another thread all the time.
+// another thread all the time; without the latter if there is an argument.
 #include <pthread.h>
 #include <signal.h>
 
@@ -24,9 +24,10 @@ static void noise(int n)
 __attribute__((noinline)) void traced(void) { noise(3); }
 __attribute__((noinline)) void after(void) { __asm__(""); }
 
-int main(void)
+int main(int argc, char **argv)
 {
     pthread_t t;
+    stop = argc > 1;
     signal(SIGUSR1, handler);
     signal(SIGUSR2, handler);
     pthread_create(&t, 0, noisy, 0);

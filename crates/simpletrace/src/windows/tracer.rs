@@ -150,7 +150,6 @@ pub struct Tracer<'a> {
     detach: bool,
     skip_wow64: bool,
     max_repeated_faults: u64,
-    left_out: u64,
 
     process_id: u32,
     process: HANDLE,
@@ -211,7 +210,6 @@ impl<'a> Tracer<'a> {
             detach: args.detach,
             skip_wow64: args.skip_wow64,
             max_repeated_faults: args.max_repeated_faults,
-            left_out: 0,
             process_id,
             process: std::ptr::null_mut(),
             threads: BTreeMap::new(),
@@ -259,8 +257,8 @@ impl<'a> Tracer<'a> {
         if !gone {
             self.shutdown();
         }
-        if self.left_out > 0 {
-            log::info!("--only-ranges left out {} events", self.left_out);
+        if let Some(n @ 1..) = self.report.status().left_out {
+            log::info!("--only-ranges left out {n} events");
         }
         result
     }
@@ -537,7 +535,7 @@ impl<'a> Tracer<'a> {
     /// from anywhere at any time.
     fn emit_aside(&mut self, tid: Option<u32>, event: &Event) -> Result<()> {
         if self.only_ranges && (tid.is_none() || self.stepped != tid) {
-            self.left_out += 1;
+            self.report.leave_out();
             return Ok(());
         }
         Ok(output::emit(tid.unwrap_or(self.process_id) as i32, event)?)
