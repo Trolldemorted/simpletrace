@@ -33,6 +33,7 @@ simpletrace-diff a.trace b.trace; echo $?
 
 Signals are recorded for the whole session, not only inside of the ranges. Add
 `--only-ranges` unless you need them: games under wine can raise hundreds of thousands.
+New threads and exits are still recorded for the whole session then.
 
 If the program should go on after the last range (a game that never exits, or to
 attach gdb to it), add `--detach`: simpletrace then exits as soon as the last range is
@@ -84,7 +85,7 @@ event stream. It is valid at any time, also while the recording is running (then
 ```sh
 jq -e '.outcome != null and .completed == .requested' a.json
 jq '{outcome, message, ranges, target}' a.json    # which range is missing, and how the program ended
-jq .left_out a.json    # null: everything was recorded; a number: events that --only-ranges left out
+jq .left_out a.json    # null: everything was recorded; a number: signals that --only-ranges left out
 ```
 
 | Outcome (exit code 1) | Meaning, and what to check |

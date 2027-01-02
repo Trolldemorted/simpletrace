@@ -62,11 +62,11 @@ threads and processes (`FORK`, `VFORK`, `CLONE`) and exits (`EXIT`) for the whol
 session and for all threads. Many Windows programs handle access violations all the
 time, which can make up most of a trace.
 
-`--only-ranges` records these events only for the thread that is being recorded, while
-it is inside of a range. The `EXIT` of the target and the events that describe its
-modules are always recorded, because `simpletrace-diff` needs them. `left_out` in the
-[status](#what-happened) says how many events were left out. If the target dies of a signal after the range, its name is
-still in the outcome, but where it happened is not.
+`--only-ranges` records signals only for the thread that is being recorded, while it is
+inside of a range. All other events are recorded as before, so the trace still shows
+which threads the target started and how they ended. `left_out` in the
+[status](#what-happened) says how many signals were left out. If the target dies of a
+signal after the range, its name is still in the outcome, but where it happened is not.
 
 The target stops shortly for every signal all the same. If it does not have to stay
 under control after the last range, `--detach` avoids that as well.
@@ -162,8 +162,8 @@ goes to stderr. The schema is described by `crates/simpletrace-common` and `test
 
 `simpletrace-diff` checks every line of a trace against that format. A field or event
 kind that it does not know, at any level, and a missing field (except for `left_out`,
-which older traces do not have) are errors (exit code 2) that name the file, the line and the field, for example if a newer version wrote
-the trace. Nothing is dropped silently.
+which older traces do not have) are errors (exit code 2) that name the file, the line
+and the field, for example if a newer version wrote the trace. Nothing is dropped silently.
 
 ### What happened?
 
@@ -194,7 +194,7 @@ simpletrace itself was killed. If the command line cannot be parsed at all (exit
 * State of the target: `NOT_FOUND`, `RUNNING`, `EXITED` (with `exit_code`),
   `SIGNALED` (with `signal`), `DETACHED` (left running, see `--detach`), `KILLED` (by
   simpletrace).
-* `left_out`: the number of events that `--only-ranges` left out, or null without that
+* `left_out`: the number of signals that `--only-ranges` left out, or null without that
   option. While the recording is running, it is as old as the last other change.
 
 The same object is the `status` of the `OUTCOME` event that ends every orderly ndjson

@@ -258,7 +258,7 @@ impl<'a> Tracer<'a> {
             self.shutdown();
         }
         if let Some(n @ 1..) = self.report.status().left_out {
-            log::info!("--only-ranges left out {n} events");
+            log::info!("--only-ranges left out {n} signals");
         }
         result
     }
@@ -370,10 +370,10 @@ impl<'a> Tracer<'a> {
                 self.update_breakpoints();
                 // Which thread created it is not known.
                 let (parent_pid, child_pid) = (self.process_id as i32, tid as i32);
-                self.emit_aside(None, &Event::Clone { parent_pid, child_pid, detached: false })?;
+                output::emit(parent_pid, &Event::Clone { parent_pid, child_pid, detached: false })?;
             }
             debug::Event::ExitThread { code } => {
-                self.emit_aside(Some(tid), &Event::Exit { code: code as i32 })?;
+                output::emit(tid as i32, &Event::Exit { code: code as i32 })?;
                 self.on_thread_exit(tid);
             }
             debug::Event::ExitProcess { code } => {
@@ -531,14 +531,13 @@ impl<'a> Tracer<'a> {
         self.ranges[self.current].end.as_ref().map_or(Ok(None), |a| self.maps.resolve(a))
     }
 
-    /// Report an event that is not about the recorded code itself, and that may come
-    /// from anywhere at any time.
-    fn emit_aside(&mut self, tid: Option<u32>, event: &Event) -> Result<()> {
-        if self.only_ranges && (tid.is_none() || self.stepped != tid) {
+    /// Exceptions can come from any thread at any time, and by the hundred thousand.
+    fn emit_stopped(&mut self, tid: u32, signal: String, rip: u64) -> Result<()> {
+        if self.only_ranges && self.stepped != Some(tid) {
             self.report.leave_out();
             return Ok(());
         }
-        Ok(output::emit(tid.unwrap_or(self.process_id) as i32, event)?)
+        Ok(output::emit(tid as i32, &Event::Stopped { signal, rip })?)
     }
 
     fn on_thread_exit(&mut self, tid: u32) {
@@ -683,7 +682,7 @@ impl<'a> Tracer<'a> {
             }
         }
         self.update_own_breakpoints(tid);
-        self.emit_aside(Some(tid), &Event::Stopped { signal: name, rip: e.address })
+        self.emit_stopped(tid, name, e.address)
     }
 
     /// Notice a target that faults forever, because its handler returns to the

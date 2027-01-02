@@ -138,6 +138,10 @@ foreach ($bits in 32, 64) {
         Expect "threads-$i" '"phase_number":5'
     }
     Compare-Traces threads-equal 0 ('--only', 'thr.exe', '--only', 'fix.dll', 'threads-1.out', 'threads-2.out')
+    # --only-ranges keeps the threads outside of the range: both workers, and the EXIT of them and the program.
+    Trace threads-ranges 0 ('--only-ranges', '--trace', "thr.exe!${u}first:thr.exe!${u}between", 'thr.exe')
+    $clones, $exits = 'CLONE', 'EXIT' | ForEach-Object { @(Select-String "`"kind`":`"$_`"" threads-ranges.out).Count }
+    Result 'threads-ranges: all threads' ($clones -ge 2 -and $exits -ge 3) "$clones CLONE, $exits EXIT"
     Trace dll-end 1 ('--trace', "thr.exe!${workerb}:fix.dll!0x3", 'thr.exe')
     Trace dll-end-reached 0 ('--trace', "thr.exe!${workerb}:fix.dll!$dllmain", 'thr.exe')
 

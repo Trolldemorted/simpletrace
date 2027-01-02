@@ -112,9 +112,8 @@ pub struct Tracer<'a> {
     /// `interrupted`: they must not get to START before it is set everywhere.
     held: Vec<(pid_t, i32)>,
     held_since: Option<Instant>,
-    /// Leave out what happens outside of the ranges, see `emit_aside`.
+    /// Leave out signals outside of the ranges.
     only_ranges: bool,
-    /// Number of events left out.
     /// Leave the target alone after the last range.
     detach: bool,
     /// Doing so: every tracee was asked to stop, and is detached once it does.
@@ -205,7 +204,7 @@ impl<'a> Tracer<'a> {
             self.shutdown(!exited);
         }
         if let Some(n @ 1..) = self.report.status().left_out {
-            log::info!("--only-ranges left out {n} events");
+            log::info!("--only-ranges left out {n} signals");
         }
         result
     }
@@ -277,7 +276,7 @@ impl<'a> Tracer<'a> {
                         (true, true) => Stop::TargetExited,
                     });
                 }
-                self.emit_aside(pid, &exit)?;
+                output::emit(pid, &exit)?;
                 self.on_thread_exit(pid)?;
                 if self.is_over() {
                     self.start_detaching()?;
@@ -556,7 +555,7 @@ impl<'a> Tracer<'a> {
                 ptrace::block_sigtrap(pid, true)?;
             }
         }
-        self.emit_aside(pid, &Event::Stopped { signal: signal_name(signal), rip })?;
+        self.emit_stopped(pid, signal_name(signal), rip)?;
         Ok(signal)
     }
 
@@ -631,17 +630,16 @@ impl<'a> Tracer<'a> {
             libc::PTRACE_EVENT_CLONE => Event::Clone { parent_pid, child_pid, detached },
             _ => return Ok(()),
         };
-        self.emit_aside(pid, &event)
+        Ok(output::emit(pid, &event)?)
     }
 
-    /// Report an event that is not about the recorded code itself, and that may
-    /// come from anywhere at any time.
-    fn emit_aside(&mut self, pid: pid_t, event: &Event) -> Result<()> {
+    /// Signals can come from any thread at any time, and by the hundred thousand.
+    fn emit_stopped(&mut self, pid: pid_t, signal: String, rip: u64) -> Result<()> {
         if self.only_ranges && self.stepped != Some(pid) {
             self.report.leave_out();
             return Ok(());
         }
-        Ok(output::emit(pid, event)?)
+        Ok(output::emit(pid, &Event::Stopped { signal, rip })?)
     }
 
     /// Whether `pid` is a process of no interest, to be detached.

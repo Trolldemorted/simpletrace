@@ -21,7 +21,7 @@ pub struct Status {
     pub completed: usize,
     pub ranges: Vec<RangeStatus>,
     pub target: TargetStatus,
-    /// Number of events that `--only-ranges` left out; null if it was not given. Traces
+    /// Number of signals (STOPPED) that `--only-ranges` left out; null if it was not given. Traces
     /// from before this field existed do not have it, and can still be read.
     #[serde(default)]
     pub left_out: Option<u64>,

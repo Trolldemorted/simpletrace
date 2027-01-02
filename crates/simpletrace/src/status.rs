@@ -59,7 +59,7 @@ impl Report {
         }
     }
 
-    /// Count an event that `--only-ranges` leaves out. There can be hundreds of thousands,
+    /// Count a signal that `--only-ranges` leaves out. There can be hundreds of thousands,
     /// so the file gets the new number only with the next other change.
     pub fn leave_out(&mut self) {
         *self.status.left_out.get_or_insert(0) += 1;

@@ -44,9 +44,9 @@ pub struct Args {
     #[arg(long)]
     pub detach: bool,
 
-    /// Record signals (STOPPED), new threads and processes (FORK, VFORK, CLONE) and
-    /// the EXIT of threads only if they concern the thread that is being recorded,
-    /// inside of a range. By default, they are recorded for the whole session.
+    /// Record signals (STOPPED) only if they concern the thread that is being recorded,
+    /// inside of a range. By default, they are recorded for the whole session, like
+    /// new threads and processes (FORK, VFORK, CLONE) and exits (EXIT) always are.
     #[arg(long)]
     pub only_ranges: bool,
 

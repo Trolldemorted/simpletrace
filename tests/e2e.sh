@@ -200,16 +200,16 @@ native() {
     status live-KILL '"outcome":null'
     [ -z "$(ls ./*.tmp 2>/dev/null)" ] || { echo "FAIL  status: temporary files left"; failed=1; }
 
-    # --only-ranges leaves out all noise, but nothing that the comparison needs.
+    # --only-ranges leaves out the signals outside of the range, and nothing else.
     gcc -O1 -pthread -o noise "$fixtures/noise.c"
     trace noise-all 0 --trace 'noise!traced:noise!after' ./noise
     trace noise-ranges 0 --only-ranges --trace 'noise!traced:noise!after' ./noise
     counts() { # NAME: number of STOPPED, CLONE and EXIT events
         echo "$(grep -c '"kind":"STOPPED"' "$1.out") $(grep -c '"kind":"CLONE"' "$1.out") $(grep -c '"kind":"EXIT"' "$1.out")"
     }
-    [ "$(counts noise-ranges)" = "3 3 1" ] || { echo "FAIL  noise-ranges: $(counts noise-ranges)"; failed=1; }
+    [ "$(counts noise-ranges)" = "3 104 105" ] || { echo "FAIL  noise-ranges: $(counts noise-ranges)"; failed=1; }
     [ "$(grep -c '"kind":"CLONE"' noise-all.out)" = 104 ] || { echo "FAIL  noise-all: $(counts noise-all)"; failed=1; }
-    expect noise-ranges 'only-ranges left out [0-9]* events'
+    expect noise-ranges 'only-ranges left out [0-9]* signals'
     expect noise-ranges '"kind":"OUTCOME".*"left_out":[1-9][0-9]*}'
     expect noise-all '"kind":"OUTCOME".*"left_out":null}'
     # The number is exact: what is missing compared to a full trace.
