@@ -5,7 +5,11 @@
 //! sections, and copies all others into anonymous memory, so for a typical
 //! mingw-built exe only the header page is file-backed and `.text` is not.
 
+use anyhow::Result;
+use simpletrace_common::anchor::symbol_offset;
 use simpletrace_common::Target;
+
+use crate::cli::Anchor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
@@ -28,14 +32,16 @@ impl Module {
 pub struct ModuleMap {
     modules: Vec<Module>,
     /// Mapped, but not part of any module.
+    #[cfg(target_os = "linux")]
     anonymous: Vec<(u64, u64)>,
 }
 
+#[cfg(target_os = "linux")]
 impl ModuleMap {
     /// Read the map of a stopped tracee.
     pub fn read(pid: i32) -> std::io::Result<Self> {
         let maps = std::fs::read(format!("/proc/{pid}/maps"))?;
-        let read = |addr, size| crate::ptrace::read_uint(pid, addr, size);
+        let read = |addr, size| crate::linux::ptrace::read_uint(pid, addr, size);
         Ok(Self::build(&String::from_utf8_lossy(&maps), |base| image_size(base, read)))
     }
 
@@ -69,13 +75,33 @@ impl ModuleMap {
         map
     }
 
-    fn find(&self, addr: u64) -> Option<&Module> {
-        self.modules.iter().rev().find(|m| m.contains(addr))
-    }
-
     /// Whether `addr` was mapped, by a module or otherwise, when this was read.
     pub fn knows(&self, addr: u64) -> bool {
         self.find(addr).is_some() || self.anonymous.iter().any(|&(s, e)| (s..e).contains(&addr))
+    }
+
+    /// Modules in `self` that are not in `other`.
+    pub fn minus<'a>(&'a self, other: &'a ModuleMap) -> impl Iterator<Item = &'a Module> {
+        self.modules.iter().filter(|m| !other.modules.contains(m))
+    }
+}
+
+/// Windows reports every change.
+#[cfg(windows)]
+impl ModuleMap {
+    pub fn add(&mut self, module: Module) {
+        self.modules.push(module);
+    }
+
+    pub fn remove(&mut self, base: u64) -> Option<Module> {
+        let index = self.modules.iter().position(|m| m.base == base)?;
+        Some(self.modules.remove(index))
+    }
+}
+
+impl ModuleMap {
+    fn find(&self, addr: u64) -> Option<&Module> {
+        self.modules.iter().rev().find(|m| m.contains(addr))
     }
 
     pub fn target(&self, addr: u64) -> Target {
@@ -92,13 +118,25 @@ impl ModuleMap {
         find(|a, b| a == b).or_else(|| find(str::eq_ignore_ascii_case))
     }
 
-    /// Modules in `self` that are not in `other`.
-    pub fn minus<'a>(&'a self, other: &'a ModuleMap) -> impl Iterator<Item = &'a Module> {
-        self.modules.iter().filter(|m| !other.modules.contains(m))
+    /// The anchor's current address; None while its module is not mapped.
+    pub fn resolve(&self, anchor: &Anchor) -> Result<Option<u64>> {
+        let (name, offset) = match anchor {
+            Anchor::Abs(addr) => return Ok(Some(*addr)),
+            Anchor::First => unreachable!("validated to be the first START"),
+            Anchor::Module { name, offset } => (name, Some(*offset)),
+            Anchor::Symbol { name, .. } => (name, None),
+        };
+        let Some(module) = self.image(name) else { return Ok(None) };
+        let offset = match (offset, anchor) {
+            (None, Anchor::Symbol { symbol, .. }) => symbol_offset(module.path.as_ref(), symbol)?,
+            (offset, _) => offset.unwrap_or(0),
+        };
+        Ok(module.base.checked_add(offset))
     }
 }
 
 /// `start-end perms offset dev inode path` -> (start, end, offset, file path)
+#[cfg(target_os = "linux")]
 fn parse_line(line: &str) -> Option<(u64, u64, u64, Option<&str>)> {
     let mut rest = line;
     let mut field = || {
@@ -118,7 +156,7 @@ fn parse_line(line: &str) -> Option<(u64, u64, u64, Option<&str>)> {
 }
 
 /// In-memory size of the PE or ELF image loaded at `base`.
-fn image_size(base: u64, read: impl Fn(u64, usize) -> Option<u64>) -> Option<u64> {
+pub fn image_size(base: u64, read: impl Fn(u64, usize) -> Option<u64>) -> Option<u64> {
     let at = |offset: u64, size| read(base.checked_add(offset)?, size);
     if at(0, 2)? == 0x5a4d {
         let pe = at(0x3c, 4)?;
@@ -146,7 +184,7 @@ fn image_size(base: u64, read: impl Fn(u64, usize) -> Option<u64>) -> Option<u64
     high.checked_sub(low)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

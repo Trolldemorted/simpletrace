@@ -1,38 +1,33 @@
-//! `simpletrace`: record the call/ret stream of a PE32 binary under wine or of
-//! a native ELF binary. See README.md.
+//! `simpletrace`: record the call/ret stream of a program. See README.md.
 
 mod binary;
 mod cli;
 mod decode;
-mod detect;
+#[cfg(target_os = "linux")]
+mod linux;
 mod modules;
 mod output;
-mod ptrace;
+mod phases;
 mod status;
-mod tracer;
+#[cfg(windows)]
+mod windows;
 
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
-use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
-use libc::pid_t;
 use simpletrace_common::anchor::symbol_offset;
 use simpletrace_common::status::Outcome;
 
-use crate::binary::Kind;
 use crate::cli::{Anchor, Args, Format};
-use crate::status::Report;
-use crate::tracer::{Stop, Tracer};
+#[cfg(target_os = "linux")]
+use crate::linux as platform;
+use crate::status::{Report, Stop};
+#[cfg(windows)]
+use crate::windows as platform;
 
-/// What to execute, and how to recognise the target below it.
-struct Launch {
-    command: Vec<CString>,
-    /// None: the launched process itself is the target.
-    probe: Option<String>,
-}
+/// What a target dies of.
+const FATAL: &str = if cfg!(windows) { "an unhandled exception" } else { "a signal" };
 
 fn main() -> ExitCode {
     let mut args = Args::parse();
@@ -75,12 +70,11 @@ fn init_logging(format: Format) {
     output::init(format == Format::Ndjson, level);
 }
 
-/// Validate the arguments and decide between wine and direct mode.
-fn prepare(args: &mut Args) -> Result<Launch> {
+/// Validate what does not depend on the platform.
+fn prepare(args: &mut Args) -> Result<platform::Launch> {
     cli::validate_ranges(&args.trace).map_err(anyhow::Error::msg)?;
     let path = &args.binary;
-    let kind = binary::kind(path).with_context(|| format!("cannot read `{}`", path.display()))?;
-    let cstring = |bytes: &[u8]| CString::new(bytes).context("argument contains NUL");
+    binary::kind(path)?;
     // A misspelt symbol should not surface only once its range is due.
     for anchor in args.trace.iter().flat_map(|r| [&r.start, &r.end]).flatten() {
         if let Anchor::Symbol { name, symbol } = anchor {
@@ -89,45 +83,13 @@ fn prepare(args: &mut Args) -> Result<Launch> {
             }
         }
     }
-    let arguments = args.command.iter().map(|a| cstring(a.as_bytes())).collect::<Result<Vec<_>>>()?;
-
-    if args.direct || (kind == Kind::Elf && !args.wine) {
-        let mut command = vec![cstring(path.as_os_str().as_bytes())?];
-        command.extend(arguments);
-        return Ok(Launch { command, probe: None });
-    }
-
-    anyhow::ensure!(
-        kind == Kind::Pe,
-        "`{}` is not {}",
-        path.display(),
-        if args.wine { "a PE file" } else { "an ELF or PE file" }
-    );
-    let name = path.file_name().context("BINARY has no file name")?.to_string_lossy().into_owned();
-    anyhow::ensure!(name.to_ascii_lowercase().ends_with(".exe"), "`{name}` does not end in `.exe`");
-    anyhow::ensure!(!arguments.is_empty(), "wine mode needs a command after `--`, e.g. `-- wine {name}`");
-    if args.trace[0].start.is_none() {
-        // Relative to the module, because wine may relocate the image.
-        let offset = binary::pe_entry_rva(path)?;
-        args.trace[0].start = Some(Anchor::Module { name: name.clone(), offset });
-    }
-    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-        log::warn!("XDG_RUNTIME_DIR is not set; wine may not find its wineserver");
-    }
-    Ok(Launch { command: arguments, probe: Some(name) })
+    platform::prepare(args)
 }
 
 /// Returns the outcome and its description.
-fn run(args: Args, launch: Launch, report: &mut Report) -> Result<(Outcome, String)> {
-    tracer::install_signal_handlers().context("cannot install signal handlers")?;
-    let pid = spawn(&launch.command, args.format == Format::Ndjson)?;
-    output::set_log_pid(pid);
-    log::info!("[{pid}] launched {:?}", launch.command);
-
-    let duration = (args.duration > 0).then(|| Duration::from_secs(args.duration));
-    let stop =
-        Tracer::new(args.trace, launch.probe, pid, args.detach, args.only_ranges, args.max_repeated_faults, report)
-            .run(duration)?;
+fn run(args: Args, launch: platform::Launch, report: &mut Report) -> Result<(Outcome, String)> {
+    let (program, limit) = (launch.program(), args.max_repeated_faults);
+    let stop = platform::run(args, launch, report)?;
     let status = report.status();
     let counts = format!("{} of {} ranges completed", status.completed, status.requested);
     Ok(match stop {
@@ -136,44 +98,16 @@ fn run(args: Args, launch: Launch, report: &mut Report) -> Result<(Outcome, Stri
         Stop::Detached => (Outcome::Incomplete, format!("target detached with {counts}")),
         Stop::BpNeverFired => (Outcome::BpNeverFired, "target exited without reaching the first START".into()),
         Stop::Timeout => (Outcome::TimeoutAbort, format!("--duration expired with {counts}")),
-        Stop::TargetKilled => (Outcome::TargetKilled, format!("target was killed by a signal with {counts}")),
+        Stop::TargetKilled => (Outcome::TargetKilled, format!("target was killed by {FATAL} with {counts}")),
         Stop::SignalLoop { signal, rip } => (
             Outcome::SignalLoop,
             format!(
-                "target killed after raising {} at 0x{rip:x} {} times in a row; see --max-repeated-faults",
-                tracer::signal_name(signal),
-                args.max_repeated_faults
+                "target killed after raising {signal} at 0x{rip:x} {limit} times in a row; see --max-repeated-faults"
             ),
         ),
         Stop::Interrupted => (Outcome::Interrupted, format!("interrupted by a signal with {counts}")),
-        Stop::ExecFailed => (Outcome::ExecFailed, format!("cannot execute {:?}", launch.command[0])),
+        Stop::ExecFailed => (Outcome::ExecFailed, format!("cannot execute {program}")),
+        #[cfg(target_os = "linux")]
         Stop::PtraceDenied => (Outcome::PtraceDenied, "ptrace is not permitted here".into()),
     })
-}
-
-/// Fork and exec `command` as a tracee.
-fn spawn(command: &[CString], ndjson: bool) -> Result<pid_t> {
-    let mut argv: Vec<_> = command.iter().map(|a| a.as_ptr()).collect();
-    argv.push(std::ptr::null());
-    match unsafe { libc::fork() } {
-        -1 => Err(std::io::Error::last_os_error()).context("fork failed"),
-        0 => {
-            unsafe {
-                // Rust ignores SIGPIPE, and ignored signals survive exec.
-                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-                if ndjson {
-                    // The target's own output must not corrupt the stream.
-                    libc::dup2(2, 1);
-                }
-            }
-            if let Err(e) = ptrace::traceme() {
-                eprintln!("simpletrace: ptrace is not permitted here: {e} (check the container's seccomp and AppArmor profiles)");
-                unsafe { libc::_exit(126) }
-            }
-            unsafe { libc::execvp(argv[0], argv.as_ptr()) };
-            eprintln!("simpletrace: cannot execute {:?}: {}", command[0], std::io::Error::last_os_error());
-            unsafe { libc::_exit(127) }
-        }
-        pid => Ok(pid),
-    }
 }

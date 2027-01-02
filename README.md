@@ -1,9 +1,10 @@
 # simpletrace
 
-Records the call/ret instruction stream of a process with `ptrace`, so that an
-original binary and its rewrite, or two runs of one binary, can be compared.
-It traces PE32 binaries under wine and native Linux ELF binaries (32 and 64 bit)
-on x86-64 hosts.
+Records the call/ret instruction stream of a process, so that an original binary and
+its rewrite, or two runs of one binary, can be compared. On x86-64 hosts, it traces
+
+* on Linux: native ELF binaries (32 and 64 bit), and PE32 binaries under wine,
+* on Windows: native PE binaries (32 and 64 bit), see [Windows](#windows).
 
 * `simpletrace` runs a program and records one or more address ranges.
 * `simpletrace-diff` compares two recordings and fails if they diverge.
@@ -14,6 +15,9 @@ simpletrace --format ndjson --trace 'prog!parse:prog!finish' ./prog -- --flag >a
 
 # wine: the full command goes after `--`; the exe's name identifies the process.
 simpletrace --format ndjson --trace 0x63c947:0x63ca80 Game.exe -- wine Game.exe /nointro >b.trace
+
+# Windows: like native.
+simpletrace --format ndjson --trace 0x63c947:0x63ca80 Game.exe -- /nointro >b.trace
 
 simpletrace-diff a.trace c.trace   # 0 = equivalent, 1 = divergence or incomplete, 2 = error
 ```
@@ -108,7 +112,7 @@ Missing data never counts as equivalent, even if it is missing on both sides: a
 range whose END was not reached, that was requested but never started, or that
 has no events left to compare, and a recording that was cut short. The exit code
 is 1 then, whatever `--only` and `--ignore` say. If the last
-range has no END, the exit status of the target is compared, too. A target that
+range has no END, how the target ended is compared, too. A target that
 is stopped by `--duration` after its last END is fine.
 
 ```sh
@@ -196,7 +200,7 @@ the log ends with `SIMPLETRACE_OUTCOME=`.
 
 Where the API description left room:
 
-* `EXIT.code` is the raw `waitpid` status word.
+* `EXIT.code` is the raw `waitpid` status word; on Windows, the exit code.
 * `CALL_IND.via` is a register name, or `0x...`, the address of the pointer.
 * `MMAP` describes a whole loaded image (`base` + image size from its headers),
   not a single mapping. Anonymous memory is not reported. The map is re-read at
@@ -228,6 +232,60 @@ e.g. for a program that emulates memory accesses in a handler.
 `SIMPLETRACE_LOG` (or `WINETRACE_LOG`) sets the log level: `error`, `warn`,
 `info` (default), `debug` or `trace`.
 
+## Windows
+
+Options, events, `--status` and exit codes are those of Linux. Build with `cargo build
+--release` for x86-64, which traces 32-bit programs, too. No driver and no
+administrator rights are needed, unless the program itself asks for them.
+
+The program is started directly, with the arguments after `--`; there is no `--wine` and
+no `--direct`. simpletrace does not follow child processes, so name the program itself
+and not a launcher.
+
+| | Linux | Windows |
+|---|---|---|
+| `STOPPED.signal` | `SIGSEGV`, ... | the exception when it is raised: `ACCESS_VIOLATION`, `CPP_EXCEPTION`, ..., or its code in hex |
+| `EXIT.code` | `waitpid` status | exit code |
+| `pid` of an event | thread id; that of the main thread is the process id | thread id, or the process id for events of the whole process |
+| `FORK`, `VFORK` | | do not exist; a new thread is a `CLONE`, whose `parent_pid` is the process id |
+| `MMAP`, `MUNMAP` | found out when needed | as they happen |
+| `@first` | first instruction of the loader | `LdrInitializeThunk` of the 64-bit ntdll |
+| outcome `TARGET_KILLED` | died of a signal | died of an exception that nobody handled |
+
+### 32-bit programs
+
+They run on top of a 64-bit layer (WoW64), and both are recorded. Such a process has two
+ntdll: `ntdll.dll` is the 32-bit one, which the program uses, and the 64-bit one is
+called `ntdll64.dll` in traces and anchors.
+
+`--skip-wow64` leaves that layer out. The thread runs through it at full speed, which
+makes ranges with many system calls several times faster. Callbacks and exception
+handlers in 32-bit code are recorded all the same. What is left is exactly what
+`simpletrace-diff` keeps with `--ignore 'wow64*' --ignore ntdll64.dll`, so record both
+sides in the same way. START and END must be in 32-bit code, except for a START at
+`@first`.
+
+### Speed
+
+About 50,000 instructions per second in a virtual machine. While it is inside of a range,
+the recorded thread is kept on one core together with simpletrace, which is several times
+faster. Several recordings at the same time use different cores.
+
+Lines of the trace can appear up to 0.1 s late.
+
+### Comparing with wine
+
+A trace from wine and one from Windows can only agree in the program's own modules
+(`--only`), because the system DLLs are different programs.
+
+### Limitations
+
+* The program can notice the debugger (`IsDebuggerPresent`), and only one debugger can be
+  attached at a time. Copy protections may refuse to run.
+* `_NO_DEBUG_HEAP=1` is set for the program, unless it is set already. Otherwise Windows
+  would give it a heap that fills and checks its blocks.
+* A debugger that attaches after `--detach` works as usual.
+
 ## Containers
 
 simpletrace uses `ptrace`, `/proc/<pid>` and, if permitted, `process_vm_readv`.
@@ -258,6 +316,7 @@ unless the AppArmor profile is replaced.
   reached, loses its SIGTRAP disposition: the kernel resets it at the tracer's
   trap. Handlers, and blocking it inside a range, are fine.
 * Only PE32 is tested under wine, not PE32+.
+* On Windows, see [there](#limitations), too.
 
 ## Layout
 
@@ -265,7 +324,7 @@ A cargo workspace; `cargo build --release` puts both programs into `target/relea
 
 | Crate | |
 |---|---|
-| `crates/simpletrace` | the tracer |
+| `crates/simpletrace` | the tracer; what depends on the system is in `src/linux` and `src/windows` |
 | `crates/simpletrace-diff` | the comparison |
 | `crates/simpletrace-common` | the trace events, which one writes and the other reads |
 
@@ -286,6 +345,7 @@ COPY --from=ghcr.io/trolldemorted/simpletrace:latest /SKILL/ /root/.claude/skill
 cargo test --workspace
 tests/e2e.sh [native] [wine] [full]              # needs gcc -m32, wine, i686-w64-mingw32-gcc
 SEVENZIP=/path/to/7zr.exe tests/e2e.sh wine      # additionally trace a real PE32 program
+powershell -ExecutionPolicy Bypass -File tests\windows.ps1   # on Windows; fixtures: tests/windows-fixtures.sh
 tests/container.sh [--no-caps] [--nnp] [--user UID] native wine
 # In Kubernetes: see tests/k8s.yaml
 ```

@@ -1,6 +1,6 @@
 [package]
 name = "simpletrace"
-description = "ptrace-based call/ret tracer for PE32 binaries under wine and native Linux ELF binaries"
+description = "call/ret tracer for native Linux and Windows programs, and for PE32 programs under wine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,22 @@ anyhow.workspace = true
 clap.workspace = true
 humantime = "2"
 iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "instr_info"] }
-libc = "0.2"
 log = { version = "0.4", features = ["std"] }
 object.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

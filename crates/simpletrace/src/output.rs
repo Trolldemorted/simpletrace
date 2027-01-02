@@ -2,7 +2,8 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::SystemTime;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use simpletrace_common::status::Status;
 use simpletrace_common::{Event, Mode};
@@ -36,19 +37,41 @@ pub fn set_log_pid(pid: i32) {
     LOG_PID.store(pid, Ordering::Relaxed);
 }
 
-/// One write per line: consumers tail the stream live.
-fn write_line(mut out: impl Write, mut line: String) -> io::Result<()> {
-    line.push('\n');
-    out.write_all(line.as_bytes())?;
-    out.flush()
+/// Lines that have not been written yet, and since when.
+static BUFFER: Mutex<(Vec<u8>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+/// How long a line may be held back: consumers tail the stream live. On Windows, a
+/// write can take longer than thousands of steps if the output is a file.
+const DELAY: Duration = Duration::from_millis(if cfg!(windows) { 100 } else { 0 });
+
+fn write_stdout(line: String) -> io::Result<()> {
+    let mut buffer = BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
+    buffer.0.extend_from_slice(line.as_bytes());
+    buffer.0.push(b'\n');
+    if buffer.1.get_or_insert_with(Instant::now).elapsed() < DELAY && buffer.0.len() < 1 << 16 {
+        return Ok(());
+    }
+    write_buffer(&mut buffer)
+}
+
+fn write_buffer((bytes, since): &mut (Vec<u8>, Option<Instant>)) -> io::Result<()> {
+    *since = None;
+    let mut out = io::stdout().lock();
+    let result = out.write_all(bytes).and_then(|()| out.flush());
+    bytes.clear();
+    result
+}
+
+/// Write what was held back. To be called before waiting for the target.
+pub fn flush() -> io::Result<()> {
+    write_buffer(&mut BUFFER.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 pub fn emit(pid: i32, event: &Event) -> io::Result<()> {
     if NDJSON.load(Ordering::Relaxed) {
-        return write_line(io::stdout().lock(), event.to_json(pid, &timestamp()));
+        return write_stdout(event.to_json(pid, &timestamp()));
     }
     match to_text(event) {
-        Some(row) => write_line(io::stdout().lock(), row),
+        Some(row) => write_stdout(row),
         None => {
             log::info!("[{pid}] {event:?}");
             Ok(())
@@ -59,7 +82,8 @@ pub fn emit(pid: i32, event: &Event) -> io::Result<()> {
 /// The last line, whatever the log level.
 pub fn emit_outcome(status: &Status) -> io::Result<()> {
     if NDJSON.load(Ordering::Relaxed) {
-        return emit(LOG_PID.load(Ordering::Relaxed), &Event::Outcome { status: status.clone() });
+        emit(LOG_PID.load(Ordering::Relaxed), &Event::Outcome { status: status.clone() })?;
+        return flush();
     }
     let outcome = serde_json::to_value(status.outcome).unwrap_or_default();
     let outcome = outcome.as_str().unwrap_or_default();
@@ -67,7 +91,7 @@ pub fn emit_outcome(status: &Status) -> io::Result<()> {
         None => log::info!("SIMPLETRACE_OUTCOME={outcome}"),
         Some(message) => log::error!("SIMPLETRACE_OUTCOME={outcome}: {message}"),
     }
-    Ok(())
+    flush()
 }
 
 struct Logger;
@@ -85,10 +109,10 @@ impl log::Log for Logger {
                 target: record.target().to_string(),
                 message: record.args().to_string(),
             };
-            write_line(io::stdout().lock(), event.to_json(LOG_PID.load(Ordering::Relaxed), &timestamp()))
+            write_stdout(event.to_json(LOG_PID.load(Ordering::Relaxed), &timestamp()))
         } else {
             let row = format!("{} {:5} [{}] {}", timestamp(), record.level(), record.target(), record.args());
-            write_line(io::stderr().lock(), row)
+            io::stderr().lock().write_all(format!("{row}\n").as_bytes())
         };
     }
 

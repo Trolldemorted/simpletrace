@@ -54,7 +54,7 @@ pub enum Event {
         child_pid: i32,
         detached: bool,
     },
-    /// `code` is the raw waitpid status word.
+    /// `code` is the raw waitpid status word; on Windows, the exit code.
     Exit {
         code: i32,
     },

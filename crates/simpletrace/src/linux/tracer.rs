@@ -19,17 +19,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use libc::{pid_t, user_regs_struct};
-use simpletrace_common::anchor::symbol_offset;
 use simpletrace_common::status::{RangeState, TargetState};
-use simpletrace_common::{Event, Mode, UNRESOLVED};
+use simpletrace_common::{Event, UNRESOLVED};
 
 use crate::cli::{Anchor, TraceRange};
-use crate::decode::{self, Op};
-use crate::detect::{self, Match};
+use crate::decode::{self, Op, Regs};
+use crate::linux::detect::{self, Match};
+use crate::linux::ptrace::{self, Resume};
+use crate::linux::syscalls::{self, Kind};
 use crate::modules::ModuleMap;
 use crate::output;
-use crate::ptrace::{self, Resume};
-use crate::status::Report;
+use crate::phases::Phases;
+use crate::status::{Report, Stop};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -55,24 +56,6 @@ struct Fault {
     rip: u64,
     rsp: u64,
     addr: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Why the event loop ended.
-pub enum Stop {
-    TargetExited,
-    BpNeverFired,
-    Timeout,
-    TargetKilled,
-    Interrupted,
-    SignalLoop {
-        signal: i32,
-        rip: u64,
-    },
-    /// All ranges are over, and the target runs on by itself.
-    Detached,
-    ExecFailed,
-    PtraceDenied,
 }
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -146,8 +129,7 @@ pub struct Tracer<'a> {
     state: State,
     /// Index of the current range.
     current: usize,
-    phase: u64,
-    steps: u64,
+    phases: Phases,
     /// The address of START, while waiting for it.
     armed: Option<u64>,
     /// START names a module that is not mapped yet.
@@ -169,8 +151,6 @@ pub struct Tracer<'a> {
     /// The target believes that SIGTRAP is blocked. If it really were, the
     /// kernel would remove its SIGTRAP handler on the next step.
     sigtrap_blocked: bool,
-    /// PHASE 0 was reported.
-    announced: bool,
     fired: bool,
 }
 
@@ -205,8 +185,7 @@ impl<'a> Tracer<'a> {
             is_final: false,
             state: State::Waiting,
             current: 0,
-            phase: 0,
-            steps: 0,
+            phases: Phases::default(),
             armed: None,
             unresolved: false,
             end: None,
@@ -217,7 +196,6 @@ impl<'a> Tracer<'a> {
             pending: None,
             syscall: None,
             sigtrap_blocked: false,
-            announced: false,
             fired: false,
         }
     }
@@ -264,7 +242,7 @@ impl<'a> Tracer<'a> {
                 return Ok(Stop::Interrupted);
             }
             if let Some(Fault { signal, rip, .. }) = self.signal_loop {
-                return Ok(Stop::SignalLoop { signal, rip });
+                return Ok(Stop::SignalLoop { signal: signal_name(signal), rip });
             }
             if self.detaching && ptrace::tracees(self.target.unwrap_or(self.launcher)).is_empty() {
                 self.report.update(|status| status.target.state = TargetState::Detached);
@@ -543,7 +521,7 @@ impl<'a> Tracer<'a> {
                     self.on_syscall_stop(pid)?;
                 } else if self.threads.contains_key(&pid)
                     && self.watching()
-                    && decode::is_map_syscall(ptrace::regs(pid)?.orig_rax)
+                    && syscalls::is_map(ptrace::regs(pid)?.orig_rax)
                 {
                     match self.state {
                         State::Tracing => {
@@ -750,11 +728,9 @@ impl<'a> Tracer<'a> {
         self.state = State::Tracing;
         self.stepped = Some(pid);
         self.report.set_range(self.current, RangeState::Tracing);
-        self.steps = 0;
-        self.phase += 1;
         self.end = self.resolve_end()?;
         let unresolved = if self.ranges[self.current].end.is_some() { UNRESOLVED } else { 0 };
-        self.emit_phase(pid, Mode::SingleStep, regs.rip, self.end.unwrap_or(unresolved))?;
+        self.phases.start(pid, regs.rip, self.end.unwrap_or(unresolved))?;
         if self.watching() {
             self.interrupt_others(pid);
         }
@@ -794,7 +770,7 @@ impl<'a> Tracer<'a> {
             return Ok(());
         }
         self.flush(pid)?;
-        self.steps += 1;
+        self.phases.steps += 1;
         // The trap flag used for stepping must not leak into the target, or it
         // keeps trapping after the range and dies (under wine, of
         // EXCEPTION_SINGLE_STEP). `pushf` stores it in memory, and wine saves
@@ -809,8 +785,7 @@ impl<'a> Tracer<'a> {
         // The instruction at END is not part of the range: it has not executed,
         // and in a rewrite the function there may well start differently.
         if self.end == Some(regs.rip) {
-            self.phase += 1;
-            self.emit_phase(pid, Mode::Cont, 0, regs.rip)?;
+            self.phases.end(pid, regs.rip)?;
             self.report.set_range(self.current, RangeState::Completed);
             self.current += 1;
             self.stepped = None;
@@ -824,48 +799,34 @@ impl<'a> Tracer<'a> {
         self.on_instruction(pid, regs)
     }
 
-    fn emit_phase(&self, pid: pid_t, mode: Mode, anchor: u64, stop_addr: u64) -> Result<()> {
-        let steps = if mode == Mode::Cont { self.steps } else { 0 };
-        Ok(output::emit(pid, &Event::Phase { phase_number: self.phase, mode, anchor, stop_addr, steps })?)
-    }
-
     /// Examine the instruction about to execute.
     fn on_instruction(&mut self, pid: pid_t, regs: &user_regs_struct) -> Result<()> {
         let mut code = [0; 15];
         let len = ptrace::read_mem(pid, regs.rip, &mut code);
         let ip = regs.rip;
-        let event = match decode::decode(regs, &code[..len], |addr, size| ptrace::read_uint(pid, addr, size)) {
-            None => return Ok(()),
-            Some(Op::MapSyscall) => {
-                self.maps_stale = true;
+        let read = |addr, size| ptrace::read_uint(pid, addr, size);
+        let Some(op) = decode::decode(&Regs::from(regs), &code[..len], read) else { return Ok(()) };
+        match op {
+            Op::Syscall { nr, abi64 } => {
+                match syscalls::classify(nr, abi64) {
+                    Some(Kind::Map) => self.maps_stale = true,
+                    Some(kind) => self.syscall = Some(SyscallStep { sets_mask: kind == Kind::Mask, entered: false }),
+                    None => {}
+                }
                 return Ok(());
             }
-            Some(op @ (Op::MaskSyscall | Op::WaitSyscall)) => {
-                self.syscall = Some(SyscallStep { sets_mask: op == Op::MaskSyscall, entered: false });
-                return Ok(());
-            }
-            Some(Op::PushFlags { next }) => {
+            Op::PushFlags { next } => {
                 self.after_pushf = Some(next);
                 return Ok(());
             }
-            Some(Op::Ret { ret_to: None, .. }) => {
+            Op::Ret { ret_to: None, .. } => {
                 log::warn!("[{pid}] ret at 0x{ip:x} with unreadable stack");
                 return Ok(());
             }
-            Some(Op::Ret { ret_to: Some(target), imm }) => {
-                self.learn(pid, [Some(target), None])?;
-                Event::Ret { target, ip, imm }
-            }
-            Some(Op::Call { dest }) => {
-                self.learn(pid, [Some(ip), dest])?;
-                Event::Call { target: self.maps.target(ip), dest: dest.map(|d| self.maps.target(d)), ip }
-            }
-            Some(Op::CallInd { via, dest }) => {
-                self.learn(pid, [Some(ip), dest])?;
-                Event::CallInd { target: self.maps.target(ip), via, dest: dest.map(|d| self.maps.target(d)), ip }
-            }
-        };
-        self.pending = Some((ip, event));
+            Op::Ret { ret_to, .. } => self.learn(pid, [ret_to, None])?,
+            Op::Call { dest } | Op::CallInd { dest, .. } => self.learn(pid, [Some(ip), dest])?,
+        }
+        self.pending = decode::event(&op, ip, &self.maps).map(|event| (ip, event));
         Ok(())
     }
 
@@ -894,24 +855,8 @@ impl<'a> Tracer<'a> {
         Ok(())
     }
 
-    /// The anchor's current address; None while its module is not mapped.
-    fn resolve(&self, anchor: &Anchor) -> Result<Option<u64>> {
-        let (name, offset) = match anchor {
-            Anchor::Abs(addr) => return Ok(Some(*addr)),
-            Anchor::First => unreachable!("validated to be the first START"),
-            Anchor::Module { name, offset } => (name, Some(*offset)),
-            Anchor::Symbol { name, .. } => (name, None),
-        };
-        let Some(module) = self.maps.image(name) else { return Ok(None) };
-        let offset = match (offset, anchor) {
-            (None, Anchor::Symbol { symbol, .. }) => symbol_offset(module.path.as_ref(), symbol)?,
-            (offset, _) => offset.unwrap_or(0),
-        };
-        Ok(module.base.checked_add(offset))
-    }
-
     fn resolve_end(&self) -> Result<Option<u64>> {
-        self.ranges[self.current].end.as_ref().map_or(Ok(None), |a| self.resolve(a))
+        self.ranges[self.current].end.as_ref().map_or(Ok(None), |a| self.maps.resolve(a))
     }
 
     /// Arm the breakpoint for the current range's START, or start waiting for
@@ -926,7 +871,7 @@ impl<'a> Tracer<'a> {
                 // `pid` stands at an exec. In wine mode, skip wrapper scripts.
                 if self.is_final {
                     let regs = ptrace::regs(pid)?;
-                    self.announce(pid, regs.rip)?;
+                    self.phases.announce(pid, regs.rip)?;
                     self.after_exec = Some(regs.rip);
                     self.start_range(pid, &regs)?;
                 }
@@ -934,9 +879,9 @@ impl<'a> Tracer<'a> {
             }
             Some(anchor @ (Anchor::Module { .. } | Anchor::Symbol { .. })) => {
                 self.refresh_maps(pid)?;
-                self.resolve(anchor)?
+                self.maps.resolve(anchor)?
             }
-            Some(anchor) => self.resolve(anchor)?,
+            Some(anchor) => self.maps.resolve(anchor)?,
             None => Some(elf_entry(pid).context("cannot determine the entry point")?),
         };
         let Some(addr) = addr else {
@@ -952,15 +897,7 @@ impl<'a> Tracer<'a> {
         self.armed = Some(addr);
         self.interrupt_others(pid);
         log::info!("[{pid}] armed range {} at 0x{addr:x}", self.current);
-        self.announce(pid, addr)
-    }
-
-    /// Report PHASE 0, once.
-    fn announce(&mut self, pid: pid_t, anchor: u64) -> Result<()> {
-        if !std::mem::replace(&mut self.announced, true) {
-            self.emit_phase(pid, Mode::Cont, anchor, 0)?;
-        }
-        Ok(())
+        Ok(self.phases.announce(pid, addr)?)
     }
 }
 
@@ -973,6 +910,17 @@ fn ignore_vanished(result: Result<()>) -> Result<()> {
             Ok(())
         }
         result => result,
+    }
+}
+
+impl From<&user_regs_struct> for Regs {
+    #[rustfmt::skip]
+    fn from(r: &user_regs_struct) -> Self {
+        Self {
+            rip: r.rip, rsp: r.rsp, rax: r.rax, rbx: r.rbx, rcx: r.rcx, rdx: r.rdx, rsi: r.rsi, rdi: r.rdi,
+            rbp: r.rbp, r8: r.r8, r9: r.r9, r10: r.r10, r11: r.r11, r12: r.r12, r13: r.r13, r14: r.r14, r15: r.r15,
+            cs: r.cs, fs_base: r.fs_base, gs_base: r.gs_base,
+        }
     }
 }
 
@@ -1002,7 +950,7 @@ fn signal_frame_flags(regs: &user_regs_struct) -> u64 {
     }
 }
 
-pub fn signal_name(signal: i32) -> String {
+fn signal_name(signal: i32) -> String {
     const NAMES: [&str; 31] = [
         "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM",
         "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF",

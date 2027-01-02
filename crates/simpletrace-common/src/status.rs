@@ -34,7 +34,7 @@ pub enum Outcome {
     BpNeverFired,
     /// `--duration` expired.
     TimeoutAbort,
-    /// A signal killed the target.
+    /// A signal, or on Windows an exception that nobody handled, killed the target.
     TargetKilled,
     /// The target faulted forever.
     SignalLoop,

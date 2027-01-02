@@ -2,7 +2,41 @@
 //! of its destination, before it executes.
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
-use libc::user_regs_struct;
+use simpletrace_common::Event;
+
+use crate::modules::ModuleMap;
+
+/// The registers that an instruction's operands can refer to.
+#[derive(Debug, Clone, Default)]
+pub struct Regs {
+    pub rip: u64,
+    pub rsp: u64,
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub cs: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+}
+
+impl Regs {
+    /// Decided per instruction: wow64 processes switch between both modes.
+    pub fn is_32bit(&self) -> bool {
+        self.cs == 0x23
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Op {
@@ -18,28 +52,33 @@ pub enum Op {
         ret_to: Option<u64>,
         imm: bool,
     },
-    /// A system call that may change the memory map.
-    MapSyscall,
-    /// A system call that sets the signal mask.
-    MaskSyscall,
-    /// A system call that waits with another signal mask.
-    WaitSyscall,
+    /// `abi64`: by the numbers of the 64-bit ABI.
+    Syscall {
+        nr: u64,
+        abi64: bool,
+    },
     /// `pushf`; `next` is the address of the following instruction.
     PushFlags {
         next: u64,
     },
 }
 
-/// mmap, munmap, mremap in either syscall ABI. The two number spaces are not
-/// told apart: a false positive only costs a re-read of the map.
-pub fn is_map_syscall(nr: u64) -> bool {
-    matches!(nr as u32, 9 | 11 | 25 | 90 | 91 | 163 | 192)
+/// The event that reports a call or return at `ip`.
+pub fn event(op: &Op, ip: u64, maps: &ModuleMap) -> Option<Event> {
+    let target = |addr: &Option<u64>| addr.map(|a| maps.target(a));
+    Some(match op {
+        Op::Call { dest } => Event::Call { target: maps.target(ip), dest: target(dest), ip },
+        Op::CallInd { via, dest } => {
+            Event::CallInd { target: maps.target(ip), via: via.clone(), dest: target(dest), ip }
+        }
+        Op::Ret { ret_to: Some(to), imm } => Event::Ret { target: *to, ip, imm: *imm },
+        _ => return None,
+    })
 }
 
 /// `read(addr, size)` reads a little-endian integer from the tracee.
-pub fn decode(regs: &user_regs_struct, code: &[u8], read: impl Fn(u64, usize) -> Option<u64>) -> Option<Op> {
-    // Decided per instruction: wow64 processes switch between both modes.
-    let bits = if regs.cs == 0x23 { 32 } else { 64 };
+pub fn decode(regs: &Regs, code: &[u8], read: impl Fn(u64, usize) -> Option<u64>) -> Option<Op> {
+    let bits = if regs.is_32bit() { 32 } else { 64 };
     let word = bits as usize / 8;
     let insn = Decoder::with_ip(bits, code, regs.rip, DecoderOptions::NONE).decode();
 
@@ -63,27 +102,14 @@ pub fn decode(regs: &user_regs_struct, code: &[u8], read: impl Fn(u64, usize) ->
             Some(Op::Ret { ret_to: read(sp, word), imm: insn.op_count() == 1 })
         }
         Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq => Some(Op::PushFlags { next: insn.next_ip() }),
-        Mnemonic::Syscall => syscall(regs.rax, bits == 64),
-        Mnemonic::Sysenter => syscall(regs.rax, false),
-        Mnemonic::Int if insn.immediate8() == 0x80 => syscall(regs.rax, false),
+        Mnemonic::Syscall => Some(Op::Syscall { nr: regs.rax, abi64: bits == 64 }),
+        Mnemonic::Sysenter => Some(Op::Syscall { nr: regs.rax, abi64: false }),
+        Mnemonic::Int if insn.immediate8() == 0x80 => Some(Op::Syscall { nr: regs.rax, abi64: false }),
         _ => None,
     }
 }
 
-fn syscall(nr: u64, abi64: bool) -> Option<Op> {
-    match (nr as u32, abi64) {
-        _ if is_map_syscall(nr) => Some(Op::MapSyscall),
-        // rt_sigprocmask, rt_sigreturn; sigprocmask, sigreturn
-        (14 | 15, true) | (175 | 173 | 126 | 119, false) => Some(Op::MaskSyscall),
-        // rt_sigsuspend, pselect6, ppoll, epoll_pwait, epoll_pwait2; sigsuspend, *_time64
-        (130 | 270 | 271 | 281 | 441, true) | (72 | 179 | 308 | 309 | 319 | 413 | 414 | 441, false) => {
-            Some(Op::WaitSyscall)
-        }
-        _ => None,
-    }
-}
-
-fn operand_address(regs: &user_regs_struct, insn: &Instruction) -> Option<u64> {
+fn operand_address(regs: &Regs, insn: &Instruction) -> Option<u64> {
     insn.virtual_address(0, 0, |reg, _, _| match reg {
         Register::FS => Some(regs.fs_base),
         Register::GS => Some(regs.gs_base),
@@ -92,7 +118,7 @@ fn operand_address(regs: &user_regs_struct, insn: &Instruction) -> Option<u64> {
     })
 }
 
-fn register(regs: &user_regs_struct, reg: Register) -> Option<u64> {
+fn register(regs: &Regs, reg: Register) -> Option<u64> {
     let full = match reg.full_register() {
         Register::RAX => regs.rax,
         Register::RBX => regs.rbx,
@@ -124,11 +150,8 @@ fn register(regs: &user_regs_struct, reg: Register) -> Option<u64> {
 mod tests {
     use super::*;
 
-    fn regs(cs: u64) -> user_regs_struct {
-        let mut r: user_regs_struct = unsafe { std::mem::zeroed() };
-        (r.cs, r.rip, r.rsp) = (cs, 0x1000, 0x8000);
-        (r.rax, r.rcx, r.r10, r.fs_base) = (0x2000, 4, 0xa000, 0x7000_0000);
-        r
+    fn regs(cs: u64) -> Regs {
+        Regs { cs, rip: 0x1000, rsp: 0x8000, rax: 0x2000, rcx: 4, r10: 0xa000, fs_base: 0x7000_0000, ..Regs::default() }
     }
 
     /// Memory where every readable address holds address + 1.
@@ -177,11 +200,10 @@ mod tests {
 
     #[test]
     fn syscalls() {
-        assert_eq!(syscall(9, true), Some(Op::MapSyscall));
-        assert_eq!(syscall(14, true), Some(Op::MaskSyscall));
-        assert_eq!(syscall(14, false), None);
-        assert_eq!(syscall(173, false), Some(Op::MaskSyscall));
-        assert_eq!(syscall(271, true), Some(Op::WaitSyscall));
+        assert_eq!(run(0x33, &[0x0f, 5]), Some(Op::Syscall { nr: 0x2000, abi64: true }));
+        for code in [[0xcd, 0x80], [0x0f, 5], [0x0f, 0x34]] {
+            assert_eq!(run(0x23, &code), Some(Op::Syscall { nr: 0x2000, abi64: false }));
+        }
     }
 
     #[test]

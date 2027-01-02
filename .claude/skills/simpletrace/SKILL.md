@@ -1,6 +1,6 @@
 ---
 name: simpletrace
-description: Record and compare call/return traces of PE32 programs under wine and of native Linux ELF programs. Use to check that a rewrite or decompilation behaves like the original binary, to find the first point where two runs or two builds diverge, to see which functions run between two addresses, or to trace code that runs before main (PE loader, DllMain, TLS callbacks, ld.so).
+description: Record and compare call/return traces of native Linux ELF programs, of PE32 programs under wine, and of native programs on Windows. Use to check that a rewrite or decompilation behaves like the original binary, to find the first point where two runs or two builds diverge, to see which functions run between two addresses, or to trace code that runs before main (PE loader, DllMain, TLS callbacks, ld.so).
 ---
 
 # simpletrace
@@ -24,6 +24,9 @@ simpletrace --format ndjson --duration 60 --trace 'prog!parse:prog!finish' ./pro
 
 # wine. The whole command goes after `--`; Game.exe before it names the process to trace.
 simpletrace --format ndjson --duration 600 --trace 0x63c947:0x63ca80 Game.exe -- wine Game.exe /nointro >orig.trace
+
+# On Windows: like native, no wine.
+simpletrace --format ndjson --duration 600 --trace 0x63c947:0x63ca80 Game.exe -- /nointro >orig.trace
 
 simpletrace-diff a.trace b.trace; echo $?
 ```
@@ -147,6 +150,20 @@ are meant to have no counterpart; for all others, add the missing record.
 
 Do not use `--ignore`, `--only` or `--ignore-call` just to get exit code 0. Say what
 was excluded when reporting that two programs are equivalent.
+
+## On Windows
+
+Everything above applies, with these differences (details: README, "Windows"):
+
+* Name the program itself, not a launcher: child processes are not followed.
+* PowerShell 5.1 writes UTF-16 when redirecting with `>`, which the diff cannot read. Use
+  `cmd /c "simpletrace ... >a.trace"`, or PowerShell 7.4 or later.
+* 32-bit programs: add `--skip-wow64` unless the 64-bit layer below them matters. It is
+  several times faster. Record both sides with it or both without.
+* `ntdll.dll` is the 32-bit ntdll then, `ntdll64.dll` the other one.
+* `STOPPED` has exception names (`ACCESS_VIOLATION`) instead of signals.
+* Compare a trace from wine with one from Windows only with `--only` for the program's
+  own modules.
 
 ## Containers
 

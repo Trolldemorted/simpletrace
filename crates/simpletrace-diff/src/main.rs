@@ -14,7 +14,7 @@ use clap::Parser;
 use object::read::pe::{ImageOptionalHeader, PeFile32};
 use object::{Object, ObjectSection};
 use simpletrace_common::anchor::parse_hex;
-use simpletrace_common::status::Status;
+use simpletrace_common::status::{Status, TargetStatus};
 use simpletrace_common::{Event, Mode, Target};
 
 use crate::ignore::{Filter, Function};
@@ -137,8 +137,6 @@ struct Trace {
     ranges: Vec<Range>,
     /// None if the recording was cut short.
     status: Option<Status>,
-    /// waitpid status of the traced process.
-    exit: Option<i32>,
     /// For each `--ignore-call`: calls and dropped events.
     ignored: Vec<(usize, usize)>,
 }
@@ -275,13 +273,13 @@ fn load(path: &Path, args: &Args, functions: &[Function]) -> Result<Trace> {
 
 fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
     let mut filter = Filter::new(functions);
-    let (mut status, mut traced, mut exit) = (None, None, None);
+    let mut status = None;
     let mut ranges: Vec<Range> = Vec::new();
     let mut modules: BTreeMap<u64, (u64, String)> = BTreeMap::new();
     let count = text.lines().count();
     for (i, json) in text.lines().enumerate() {
         let line = i + 1;
-        let (event, pid) = match Event::from_json(json) {
+        let (event, _) = match Event::from_json(json) {
             Ok(read) => read,
             // The tracer may have been killed while writing the last line.
             Err(e) if e.is_eof() && line == count && !text.ends_with('\n') => break,
@@ -299,7 +297,6 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
                 continue;
             }
             Event::BpHit { target, .. } => {
-                traced = Some(pid);
                 if let Some(range) = ranges.last_mut() {
                     range.unfinished = filter.finish();
                 }
@@ -324,18 +321,13 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
                 };
                 (Op::Ret, site, None)
             }
-            Event::Exit { code } => {
-                if traced == Some(pid) {
-                    exit = Some(code);
-                }
-                continue;
-            }
             Event::Outcome { status: s } => {
                 status = Some(s);
                 continue;
             }
             Event::Log { .. }
             | Event::Exec { .. }
+            | Event::Exit { .. }
             | Event::Fork { .. }
             | Event::Vfork { .. }
             | Event::Clone { .. }
@@ -356,7 +348,7 @@ fn parse(text: &str, args: &Args, functions: &[Function]) -> Result<Trace> {
     if let Some(range) = ranges.last_mut() {
         range.unfinished = filter.finish();
     }
-    Ok(Trace { ranges, status, exit, ignored: filter.counts })
+    Ok(Trace { ranges, status, ignored: filter.counts })
 }
 
 /// Print the first divergence of a range; returns whether there is one.
@@ -438,18 +430,21 @@ fn compare_traces(left: &Trace, right: &Trace, matcher: &Matcher, context: usize
         }
     }
     let endless = |t: &Trace| t.ranges.last().is_some_and(|r| r.endless);
-    if endless(left) && endless(right) && left.exit != right.exit {
-        report(format!("the targets ended differently: {} vs {}", describe(left.exit), describe(right.exit)));
+    if let (true, true, Some(l), Some(r)) = (endless(left), endless(right), &left.status, &right.status) {
+        let fate = |t: &TargetStatus| (t.state, t.exit_code, t.signal.clone());
+        if fate(&l.target) != fate(&r.target) {
+            report(format!("the targets ended differently: {} vs {}", describe(&l.target), describe(&r.target)));
+        }
     }
     diverged
 }
 
-/// A waitpid status in words.
-fn describe(status: Option<i32>) -> String {
-    match status {
-        None => "unknown".into(),
-        Some(s) if s & 0x7f == 0 => format!("exit code {}", s >> 8 & 0xff),
-        Some(s) => format!("signal {}", s & 0x7f),
+/// How a target ended, in words.
+fn describe(target: &TargetStatus) -> String {
+    match (target.exit_code, &target.signal) {
+        (Some(code), _) => format!("exit code {code}"),
+        (_, Some(signal)) => signal.clone(),
+        _ => format!("{:?}", target.state),
     }
 }
 
@@ -466,6 +461,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use simpletrace_common::status::TargetState;
+
     use super::*;
 
     fn args(extra: &[&str]) -> Args {
@@ -537,12 +534,23 @@ mod tests {
     }
 
     #[test]
-    fn endless_ranges_compare_the_exit_status() {
-        let base = trace("a.exe", 0x40_0000, 16, 1, false).replace(r#""stop_addr":2"#, r#""stop_addr":0"#);
-        let ended = |pid: i32, code| format!("{base}{}\n{}", Event::Exit { code }.to_json(pid, ""), outcome(1, 1));
-        assert!(!diverges(&ended(1, 0), &ended(1, 0), &[]));
-        assert!(diverges(&ended(1, 0), &ended(1, 256), &[]));
-        assert!(!diverges(&ended(2, 0), &ended(2, 256), &[]), "another process");
+    fn endless_ranges_compare_how_the_target_ended() {
+        let base = trace("a.exe", 0x40_0000, 16, 1, false);
+        let ended = |base: &str, state, exit_code| {
+            let mut status = Status::new(vec![(None, None)]);
+            status.completed = 1;
+            (status.target.state, status.target.exit_code) = (state, exit_code);
+            format!("{base}{}\n", Event::Outcome { status }.to_json(1, ""))
+        };
+        let endless = base.replace(r#""stop_addr":2"#, r#""stop_addr":0"#);
+        let exited = ended(&endless, TargetState::Exited, Some(0));
+        assert!(!diverges(&exited, &exited, &[]));
+        assert!(diverges(&exited, &ended(&endless, TargetState::Exited, Some(1)), &[]));
+        assert!(diverges(&exited, &ended(&endless, TargetState::Signaled, None), &[]));
+        // It does not matter what happened after an END.
+        let closed = trace("a.exe", 0x40_0000, 16, 1, true).replace(&outcome(1, 1), "");
+        let code = |code| ended(&closed, TargetState::Exited, Some(code));
+        assert!(!diverges(&code(0), &code(1), &[]));
     }
 
     #[test]

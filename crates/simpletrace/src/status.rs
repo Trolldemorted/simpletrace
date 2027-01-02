@@ -8,6 +8,25 @@ use simpletrace_common::status::{Outcome, RangeState, Status, TargetState};
 
 use crate::cli::{Anchor, TraceRange};
 
+/// Why the recording ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    TargetExited,
+    BpNeverFired,
+    Timeout,
+    TargetKilled,
+    Interrupted,
+    SignalLoop {
+        signal: String,
+        rip: u64,
+    },
+    /// All ranges are over, and the target runs on by itself.
+    Detached,
+    ExecFailed,
+    #[cfg(target_os = "linux")]
+    PtraceDenied,
+}
+
 pub struct Report {
     path: Option<PathBuf>,
     status: Status,

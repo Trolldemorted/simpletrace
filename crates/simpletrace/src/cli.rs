@@ -5,18 +5,21 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use simpletrace_common::anchor::parse_hex;
 
+const SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
     Text,
     Ndjson,
 }
 
-/// Record the call/ret stream of a PE32 binary under wine or a native ELF binary.
+/// Record the call/ret stream of a program: on Linux, of a native ELF binary or a
+/// PE32 binary under wine; on Windows, of a 32-bit or 64-bit PE binary.
 #[derive(Parser, Debug)]
 #[command(name = "simpletrace", version)]
 pub struct Args {
-    /// Binary under test. ELF files are executed directly; for PE files the
-    /// basename identifies the target process below the wine command.
+    /// Binary under test. It is executed directly, except for PE files on Linux: there,
+    /// the basename identifies the target process below the wine command.
     #[arg(value_name = "BINARY")]
     pub binary: PathBuf,
 
@@ -59,16 +62,25 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub status: Option<PathBuf>,
 
+    /// Do not record the 64-bit layer that runs below a 32-bit program (WoW64): it is
+    /// run through at full speed, which makes ranges with many system calls several
+    /// times faster. START and END must be in 32-bit code then.
+    #[cfg(windows)]
+    #[arg(long)]
+    pub skip_wow64: bool,
+
     /// Execute BINARY directly (default for ELF files).
+    #[cfg(target_os = "linux")]
     #[arg(long, conflicts_with = "wine")]
     pub direct: bool,
 
     /// Force wine mode (default for PE files).
+    #[cfg(target_os = "linux")]
     #[arg(long)]
     pub wine: bool,
 
-    /// wine mode: the full command to launch (`wine game.exe /nointro`).
-    /// Direct mode: arguments passed to BINARY.
+    /// Arguments passed to BINARY. In wine mode, which Linux has: the full command to
+    /// launch (`wine game.exe /nointro`).
     #[arg(last = true, value_name = "COMMAND ARGS")]
     pub command: Vec<String>,
 }
@@ -126,7 +138,7 @@ fn parse_anchor(s: &str) -> Result<Anchor, String> {
         return parse_hex(s).map(Anchor::Abs);
     };
     // `./prog!0x10` is accepted; modules are matched by basename.
-    let name = module.rsplit('/').next().unwrap_or_default();
+    let name = module.rsplit(SEPARATORS).next().unwrap_or_default();
     if name.is_empty() {
         return Err(format!("empty module name in `{s}`"));
     }
